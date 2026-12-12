@@ -1,4 +1,4 @@
-# Interface Tradutores (V1)
+# Interface Tradutores (v1.13)
 
 Aplicação desktop em Python para simplificar o fluxo de exportação/importação de textos de jogos Ren'Py, RPGM e Unity.
 
@@ -77,6 +77,19 @@ Na etapa 3 dos modos Ren'Py/RPGM/Unity, também existe a opção **Exportar + tr
 Ela traduz o TXT exportado localmente via Ollama, salva uma cópia traduzida no workspace e então roda a importação normal.
 Se a tradução local falhar (serviço offline, timeout, cancelamento), o app mantém o TXT exportado pronto para o fluxo manual.
 
+### Memória de tradução Ren'Py
+
+Por padrão, a opção **Reaproveitar traduções anteriores (Ren'Py)** fica ativada na etapa 3.
+
+- Na primeira exportação de um jogo, todas as falas são incluídas no TXT.
+- Após uma importação bem-sucedida, o app salva as traduções em `%LOCALAPPDATA%\InterfaceTradutores\translation_memory\renpy`.
+- Em versões novas do mesmo jogo, falas com o texto original idêntico são reaproveitadas automaticamente; o TXT contém somente falas novas ou alteradas.
+- A importação combina as traduções reaproveitadas com as novas e atualiza a memória ao finalizar.
+- Se não houver fala nova, o fluxo automático pula a tradução local e importa diretamente a partir da memória.
+- O arquivo interno `renpy_export_plan.json`, no workspace Ren'Py, mantém a sequência completa necessária para a importação. Não edite ou remova esse arquivo entre exportar e importar.
+
+O reaproveitamento usa correspondência exata do texto original protegido. Uma fala que o desenvolvedor alterou é tratada como nova, mesmo que a alteração seja pequena.
+
 Também na etapa 3 há opções para dividir/juntar TXT grande:
 - **Dividir TXT gerado**: cria `parte_00.txt`, `parte_01.txt`, ... em `Downloads`.
 - Na divisão, o app também grava `parte_manifest.json` para validar segurança da junção.
@@ -151,12 +164,14 @@ No Unity com Addressables (`StreamingAssets/aa`), o app pode detectar bundles de
 Na etapa 2, quando a engine selecionada é Ren'Py, existe um painel extra de preparação:
 
 - `Detectar versão`: tenta encontrar a versão lendo `renpy/version.py`, `renpy/__init__.py` e `log.txt`.
-- `Executar UnRen`: no Windows usa `UnRen-forall.bat`; no Linux usa script `.sh`/executável e, para `.bat`, tenta executar via Wine (se instalado), com cópia temporária para a raiz do jogo.
+- `Executar UnRen`: ao selecionar a pasta do UnRen, o app executa `UnRen-forall.bat` diretamente nessa pasta e passa a pasta do jogo como argumento. No Linux, scripts `.bat` usam Wine quando disponível. Caso seja selecionado apenas um script avulso, o app usa uma cópia temporária na raiz do jogo por compatibilidade.
 - `Reverificar launchers`: procura versões em uma pasta configurada no padrão `renpy-<versão>-sdk`, com `renpy.exe` (Windows) ou `renpy.sh` (Linux) na raiz.
 - `Abrir launcher`: abre o launcher compatível com a versão detectada (mesmo `major.minor`, patch mais próximo).
 - `Selecionar launcher manual`: fallback quando não há compatível automático.
 
 Após importar no Ren'Py, o app tenta copiar `force_language.rpy` para `...\game\force_language.rpy`.
+
+Na exportação Ren'Py, arquivos de tradução como `common.rpy`, `options.rpy` e `screens.rpy` também são processados. Tags e placeholders técnicos, por exemplo `{#weekday}`, são protegidos e restaurados na importação para preservar o funcionamento do jogo.
 
 Observação de segurança:
 

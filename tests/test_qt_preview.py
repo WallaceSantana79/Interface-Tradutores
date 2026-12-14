@@ -19,6 +19,22 @@ except ImportError:
 
 @unittest.skipIf(QApplication is None, "PySide6 não instalado")
 class PreviewExportTests(unittest.TestCase):
+    def test_unity_controls_follow_selected_engine(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            with patch.dict(os.environ, {"INTERFACE_TRADUTORES_MEMORY_DIR": tmp}), patch("qt_preview.QSettings", side_effect=lambda *_: QSettings(str(Path(tmp) / "settings.ini"), QSettings.IniFormat)):
+                window = MainWindow()
+                window.show()
+                window.show_page(1)
+                app.processEvents()
+                for engine, hidden in (("renpy", True), ("unity", False), ("rpgm", True), ("unity", False)):
+                    window.engine_combo.setCurrentIndex(window.engine_combo.findData(engine))
+                    app.processEvents()
+                    self.assertEqual(window.unity_controls.isHidden(), hidden)
+                    self.assertEqual(window.unity_tables.isVisible(), not hidden)
+                window.close()
+                app.processEvents()
+
     def test_import_preferences_persist_between_windows(self) -> None:
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:

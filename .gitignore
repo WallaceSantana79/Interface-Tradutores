@@ -6,10 +6,16 @@ workspace/
 .venv-build/
 build/
 dist/
+build-preview/
+dist-preview/
 *.spec
 !InterfaceTradutores.spec
+!InterfaceTradutoresPreview.spec
 Ren'pys
 Ren'Pys/
-RenPys/
+RenPys/*
+!RenPys/Jogos/
+RenPys/Jogos/*
+!RenPys/Jogos/.gitkeep
 Teste
 .codex

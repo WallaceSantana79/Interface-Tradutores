@@ -8,6 +8,8 @@ build/
 dist/
 build-preview/
 dist-preview/
+build-next/
+dist-next/
 *.spec
 !InterfaceTradutores.spec
 !InterfaceTradutoresPreview.spec

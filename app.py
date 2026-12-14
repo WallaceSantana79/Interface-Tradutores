@@ -12,6 +12,7 @@ import threading
 import tkinter as tk
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
@@ -64,7 +65,14 @@ from translator_core.renpy_prepare import (
     remover_descompactador_temporario,
     selecionar_launcher_compativel,
 )
-from translator_core.renpy_core import expected_new_counts_from_plan
+from translator_core.renpy_core import (
+    RenpyTranslationMemoryInfo,
+    backup_translation_memory,
+    delete_translation_memory,
+    expected_new_counts_from_plan,
+    list_translation_memories,
+    translation_memory_root,
+)
 from translator_core.unity_core import (
     clear_unity_selected_table_for_project,
     describe_unity_data_dir,
@@ -85,7 +93,7 @@ except ImportError:
 
 
 APP_DIR = Path(__file__).resolve().parent
-APP_VERSION = "v1.13"
+APP_VERSION = "v1.14"
 APP_DEFAULT_GEOMETRY = "780x560"
 APP_BASE_MIN_SIZE = (700, 500)
 APP_RENPY_STEP2_MIN_SIZE = (740, 640)
@@ -181,7 +189,9 @@ def resolve_workspace_root(*, frozen: bool | None = None) -> Path:
 
 WORKSPACE_ROOT = resolve_workspace_root()
 WORKSPACE_ROOT.mkdir(parents=True, exist_ok=True)
-DOWNLOADS_DIR = Path.home() / "Downloads"
+from translator_core.user_paths import downloads_directory
+
+DOWNLOADS_DIR = downloads_directory()
 
 
 def open_in_os(path: str | Path) -> None:
@@ -208,6 +218,25 @@ def open_in_os(path: str | Path) -> None:
         subprocess.run(["open", target], check=False)
         return
     subprocess.run(["xdg-open", target], check=False)
+
+
+def _format_memory_timestamp(value: str) -> str:
+    if not value:
+        return "-"
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.astimezone().strftime("%d/%m/%Y %H:%M")
+    except ValueError:
+        return value
+
+
+def _format_file_size(size_bytes: int) -> str:
+    size = max(0, size_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GB"
 
 
 def normalize_dropped_items(raw_items: list[str]) -> list[Path]:
@@ -1005,6 +1034,12 @@ class TranslatorWizardApp:
             command=self._save_settings,
         )
         self.renpy_reuse_memory_check.pack(anchor="w", pady=(0, 8))
+        self.manage_renpy_memory_button = ttk.Button(
+            frame,
+            text="Gerenciar memórias Ren'Py",
+            command=self._open_renpy_memory_manager,
+        )
+        self.manage_renpy_memory_button.pack(anchor="w", pady=(0, 8))
 
         ttk.Button(frame, text="Executar exportação", command=self._run_export).pack(anchor="w")
         self.auto_translate_import_button = ttk.Button(
@@ -1783,6 +1818,8 @@ class TranslatorWizardApp:
             self.cancel_translation_button.configure(state="normal" if translation_busy else "disabled")
         if hasattr(self, "renpy_reuse_memory_check"):
             self.renpy_reuse_memory_check.configure(state="normal" if (is_renpy and not app_busy) else "disabled")
+        if hasattr(self, "manage_renpy_memory_button"):
+            self.manage_renpy_memory_button.configure(state="normal" if (is_renpy and not app_busy) else "disabled")
 
         if not is_renpy:
             if self.current_step == 1:
@@ -3292,6 +3329,160 @@ class TranslatorWizardApp:
             open_in_os(self.generated_translation_path.parent)
         except Exception as exc:
             messagebox.showerror("Erro ao abrir pasta", str(exc))
+
+    def _open_renpy_memory_manager(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Memórias de tradução Ren'Py")
+        dialog.transient(self.root)
+        dialog.minsize(850, 430)
+        dialog.geometry("980x520")
+
+        frame = ttk.Frame(dialog, padding=14)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Memórias de tradução Ren'Py", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(
+            frame,
+            text=f"Pasta: {translation_memory_root()}",
+            style="Hint.TLabel",
+        ).pack(anchor="w", pady=(2, 10))
+
+        columns = ("game", "entries", "created", "updated", "size", "status")
+        table_frame = ttk.Frame(frame)
+        table_frame.pack(fill="both", expand=True)
+        table = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
+        headings = {
+            "game": ("Jogo", 230),
+            "entries": ("Falas", 80),
+            "created": ("Criada", 150),
+            "updated": ("Atualizada", 150),
+            "size": ("Tamanho", 90),
+            "status": ("Estado", 125),
+        }
+        for key, (title, width) in headings.items():
+            table.heading(key, text=title)
+            table.column(key, width=width, anchor="center" if key != "game" else "w", stretch=key == "game")
+        scroll = ttk.Scrollbar(table_frame, orient="vertical", command=table.yview)
+        table.configure(yscrollcommand=scroll.set)
+        table.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        status_var = tk.StringVar(value="Carregando memórias...")
+        ttk.Label(frame, textvariable=status_var, style="Hint.TLabel").pack(anchor="w", pady=(8, 4))
+        memories_by_item: dict[str, RenpyTranslationMemoryInfo] = {}
+
+        def selected_memory() -> RenpyTranslationMemoryInfo | None:
+            selected = table.selection()
+            if not selected:
+                messagebox.showinfo("Memória Ren'Py", "Selecione uma memória na lista.", parent=dialog)
+                return None
+            return memories_by_item.get(selected[0])
+
+        def refresh() -> None:
+            memories_by_item.clear()
+            table.delete(*table.get_children())
+            try:
+                memories = list_translation_memories()
+            except OSError as exc:
+                status_var.set(f"Não foi possível ler a pasta de memórias: {exc}")
+                return
+            for index, memory in enumerate(memories):
+                item_id = str(index)
+                memories_by_item[item_id] = memory
+                table.insert(
+                    "",
+                    "end",
+                    iid=item_id,
+                    values=(
+                        memory.game_key,
+                        memory.entries_count,
+                        _format_memory_timestamp(memory.created_at),
+                        _format_memory_timestamp(memory.updated_at),
+                        _format_file_size(memory.size_bytes),
+                        "Íntegra" if memory.is_valid else "JSON inválido",
+                    ),
+                )
+            if memories:
+                status_var.set(f"{len(memories)} memória(s) encontrada(s).")
+            else:
+                status_var.set("Nenhuma memória Ren'Py salva ainda.")
+
+        def open_selected() -> None:
+            memory = selected_memory()
+            if memory is None:
+                return
+            try:
+                open_in_os(memory.path)
+            except Exception as exc:
+                messagebox.showerror("Erro ao abrir memória", str(exc), parent=dialog)
+
+        def open_folder() -> None:
+            folder = translation_memory_root()
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                open_in_os(folder)
+            except Exception as exc:
+                messagebox.showerror("Erro ao abrir pasta", str(exc), parent=dialog)
+
+        def save_backup() -> None:
+            memory = selected_memory()
+            if memory is None:
+                return
+            destination = filedialog.asksaveasfilename(
+                parent=dialog,
+                title="Salvar cópia da memória Ren'Py",
+                initialdir=str(DOWNLOADS_DIR),
+                initialfile=f"{memory.game_key}.json",
+                defaultextension=".json",
+                filetypes=[("Memória Ren'Py", "*.json"), ("Todos os arquivos", "*.*")],
+            )
+            if not destination:
+                return
+            try:
+                if Path(destination).resolve() == memory.path.resolve():
+                    raise ValueError("Escolha um destino diferente da memória original.")
+                backup_path = backup_translation_memory(memory.path, destination)
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Erro ao salvar cópia", str(exc), parent=dialog)
+                return
+            status_var.set(f"Cópia salva em: {backup_path}")
+            self._set_message(f"Backup da memória Ren'Py salvo em: {backup_path}")
+
+        def delete_selected() -> None:
+            memory = selected_memory()
+            if memory is None:
+                return
+            confirmed = messagebox.askyesno(
+                "Excluir memória Ren'Py",
+                (
+                    f"Excluir permanentemente a memória do jogo '{memory.game_key}'?\n\n"
+                    f"Falas armazenadas: {memory.entries_count}\n"
+                    "Esta ação não altera os arquivos do jogo."
+                ),
+                icon="warning",
+                parent=dialog,
+            )
+            if not confirmed:
+                return
+            try:
+                delete_translation_memory(memory.path)
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Erro ao excluir memória", str(exc), parent=dialog)
+                return
+            self._set_message(f"Memória Ren'Py removida: {memory.game_key}")
+            refresh()
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=(8, 0))
+        ttk.Button(buttons, text="Atualizar", command=refresh).pack(side="left")
+        ttk.Button(buttons, text="Abrir memória", command=open_selected).pack(side="left", padx=(8, 0))
+        ttk.Button(buttons, text="Abrir pasta", command=open_folder).pack(side="left", padx=(8, 0))
+        ttk.Button(buttons, text="Salvar cópia...", command=save_backup).pack(side="left", padx=(8, 0))
+        ttk.Button(buttons, text="Excluir selecionada", command=delete_selected).pack(side="left", padx=(8, 0))
+        ttk.Button(buttons, text="Fechar", command=dialog.destroy).pack(side="right")
+
+        table.bind("<Double-1>", lambda _event: open_selected())
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        refresh()
 
     def _set_split_join_buttons_state(self, enabled: bool) -> None:
         state = "normal" if enabled else "disabled"

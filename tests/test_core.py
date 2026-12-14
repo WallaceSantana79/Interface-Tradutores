@@ -9,6 +9,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from translator_core.orchestrator import exportar, importar, pre_validar_importacao
+from translator_core.renpy_core import (
+    backup_translation_memory,
+    delete_translation_memory,
+    list_translation_memories,
+    translation_memory_root,
+)
 
 
 class CoreWorkflowTests(unittest.TestCase):
@@ -58,6 +64,60 @@ class CoreWorkflowTests(unittest.TestCase):
 
         final_text = script_path.read_text(encoding="utf-8-sig")
         self.assertIn('"Oi [player]"', final_text)
+
+    def test_renpy_custom_translation_folder_export_and_import(self) -> None:
+        project = self.root / "custom_language_game"
+        tl = project / "game" / "tl" / "minha_traducao"
+        tl.mkdir(parents=True)
+        script = tl / "script.rpy"
+        script.write_text('# e "Hello"\ne "Hello"\n', encoding="utf-8")
+        missing = exportar("renpy", project, self.workspace)
+        self.assertFalse(missing.success)
+        self.assertIn("Generate Translations", missing.message)
+        result = exportar("renpy", project, self.workspace, renpy_language="minha_traducao")
+        self.assertTrue(result.success, result.message)
+        txt = self.workspace / "renpy" / "all_translations.txt"
+        txt.write_text(txt.read_text(encoding="utf-8-sig").replace("Hello", "Ola"), encoding="utf-8-sig")
+        result = importar("renpy", project, self.workspace, txt, criar_backup=False, renpy_language="minha_traducao")
+        self.assertTrue(result.success, result.message)
+        self.assertIn('e "Ola"', script.read_text(encoding="utf-8-sig"))
+        invalid = exportar("renpy", project, self.workspace, renpy_language="../outro")
+        self.assertFalse(invalid.success)
+
+    def test_renpy_translation_memory_manager_lists_backs_up_and_deletes_memory(self) -> None:
+        project = self.root / "Managed Memory Game"
+        tl_dir = project / "game" / "tl" / "portuguese"
+        tl_dir.mkdir(parents=True)
+        script_path = tl_dir / "script.rpy"
+        script_path.write_text('# e "Remember me"\ne "Remember me"\n', encoding="utf-8-sig")
+
+        self.assertTrue(exportar("renpy", project, self.workspace).success)
+        translated_path = self.workspace / "renpy" / "all_translations.txt"
+        translated_path.write_text(
+            translated_path.read_text(encoding="utf-8-sig").replace("Remember me", "Lembre de mim"),
+            encoding="utf-8-sig",
+        )
+        self.assertTrue(importar("renpy", project, self.workspace, translated_path, criar_backup=False).success)
+
+        memories = list_translation_memories()
+        self.assertEqual(len(memories), 1)
+        memory = memories[0]
+        self.assertEqual(memory.game_key, "managed-memory-game")
+        self.assertEqual(memory.entries_count, 1)
+        self.assertTrue(memory.is_valid)
+        self.assertGreater(memory.size_bytes, 0)
+        self.assertTrue(memory.created_at)
+        self.assertTrue(memory.updated_at)
+        self.assertEqual(memory.path.parent, translation_memory_root())
+
+        backup_path = self.root / "backups" / "managed-memory.json"
+        self.assertEqual(backup_translation_memory(memory.path, backup_path), backup_path)
+        self.assertTrue(backup_path.exists())
+        with self.assertRaises(ValueError):
+            delete_translation_memory(backup_path)
+
+        delete_translation_memory(memory.path)
+        self.assertEqual(list_translation_memories(), [])
 
     def test_renpy_translation_memory_exports_only_new_lines_and_imports_full_script(self) -> None:
         memory_root = self.root / "translation_memory"

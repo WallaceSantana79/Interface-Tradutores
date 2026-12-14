@@ -1,0 +1,1579 @@
+from __future__ import annotations
+
+import os
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QFile, QFileInfo, QObject, QSettings, QThread, QTimer, Signal, Qt, QUrl, QSize, QRect
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QPalette, QIcon, QPainter
+from PySide6.QtWidgets import (
+    QApplication,
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFileIconProvider,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QListWidget,
+    QListWidgetItem,
+    QStyledItemDelegate,
+    QStyle,
+    QMessageBox,
+    QPushButton,
+    QStackedWidget,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from translator_core.renpy_core import (
+    RenpyTranslationMemoryInfo,
+    backup_translation_memory,
+    delete_translation_memory,
+    list_translation_memories,
+    translation_memory_root,
+    _memory_game_key,
+)
+from translator_core.orchestrator import exportar, importar, pre_validar_importacao, engine_workspace_dir, translation_filename_for_engine
+from translator_core.text_parts import split_text_file, merge_parts_into_target, MANIFEST_FILENAME
+from translator_core.local_translate import LocalTranslateConfig, translate_document_local, DEFAULT_MODEL
+from translator_core.user_paths import downloads_directory
+from translator_core.unity_core import detectar_tabelas_idioma_unity, set_unity_selected_table_for_project
+from translator_core.renpy_core import expected_new_counts_from_plan
+from translator_core.renpy_prepare import detectar_versao_renpy, detectar_executavel_jogo, abrir_processo_jogo, executar_unren_em_pasta, listar_launchers, selecionar_launcher_compativel, aplicar_force_language
+
+
+APP_NAME = "Interface Tradutores"
+APP_VERSION = "PySide6"
+THEME_KEY = "appearance/theme"
+LIGHT_THEME = "light"
+DARK_THEME = "dark"
+
+
+def default_unren_folder() -> Path | None:
+    roots = [Path(__file__).resolve().parent, Path.cwd()]
+    if getattr(sys, "frozen", False):
+        bundled = getattr(sys, "_MEIPASS", None)
+        if bundled:
+            roots.insert(0, Path(bundled))
+        roots.extend(Path(sys.executable).resolve().parents)
+    for root in roots:
+        tools = root / "FERRAMENTAS - TRADUZIR - RENPY"
+        if tools.is_dir():
+            for folder in sorted(tools.glob("UnRen-forall-*"), reverse=True):
+                if (folder / "UnRen-forall.bat").is_file():
+                    return folder
+    return None
+
+
+def preview_workspace_root() -> Path:
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")))
+    return base / "InterfaceTradutores" / "workspace"
+
+
+def scan_game_folders(folders: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    found: list[tuple[str, str]] = []
+    warnings: list[str] = []
+    for raw in folders:
+        root = Path(raw)
+        try:
+            children = list(root.iterdir())
+        except OSError as exc:
+            warnings.append(f"{root}: {exc}")
+            continue
+        for child in children:
+            try:
+                if not child.is_dir() or child.is_symlink():
+                    continue
+                if (child / "renpy").is_dir() and (child / "game").is_dir():
+                    engine = "renpy"
+                elif (child / "www" / "data" / "System.json").is_file() or (child / "data" / "System.json").is_file():
+                    engine = "rpgm"
+                elif any(p.is_dir() and p.name.lower().endswith("_data") for p in child.iterdir()):
+                    engine = "unity"
+                else:
+                    continue
+                found.append((str(child.resolve()), engine))
+            except OSError as exc:
+                warnings.append(f"{child}: {exc}")
+    return found, warnings
+
+
+class LibraryScanWorker(QObject):
+    finished = Signal(object)
+
+    def __init__(self, folders: list[str]) -> None:
+        super().__init__()
+        self.folders = folders
+
+    def run(self) -> None:
+        try:
+            self.finished.emit(scan_game_folders(self.folders))
+        except Exception as exc:
+            self.finished.emit(([], [str(exc)]))
+
+
+class ExportWorker(QObject):
+    finished = Signal(object)
+
+    def __init__(self, engine: str, project: str, reuse: bool, language: str = "portuguese") -> None:
+        super().__init__()
+        self.engine, self.project, self.reuse = engine, project, reuse
+        self.language = language
+
+    def run(self) -> None:
+        try:
+            result = exportar(self.engine, self.project, preview_workspace_root(), use_translation_memory=self.reuse, renpy_language=self.language)
+        except Exception as exc:
+            from translator_core.models import JobResult
+            result = JobResult(False, f"Falha na exportação: {exc}")
+        self.finished.emit(result)
+
+
+class ImportWorker(QObject):
+    finished = Signal(object)
+
+    def __init__(self, engine: str, project: str, translated: str, backup: bool, language: str = "portuguese") -> None:
+        super().__init__()
+        self.engine, self.project, self.translated, self.backup = engine, project, translated, backup
+        self.language = language
+
+    def run(self) -> None:
+        try:
+            result = importar(self.engine, self.project, preview_workspace_root(), self.translated, self.backup, renpy_language=self.language)
+        except Exception as exc:
+            from translator_core.models import JobResult
+            result = JobResult(False, f"Falha na importação: {exc}")
+        self.finished.emit(result)
+
+
+class LocalTranslationWorker(QObject):
+    finished = Signal(object)
+    progress = Signal(int, int)
+
+    def __init__(self, source: Path, model: str, cancel: threading.Event) -> None:
+        super().__init__()
+        self.source, self.model, self.cancel = source, model, cancel
+
+    def run(self) -> None:
+        try:
+            result = translate_document_local(LocalTranslateConfig(
+                input_path=self.source, output_dir=self.source.parent, model=self.model,
+                cancel_event=self.cancel, progress_callback=self.progress.emit,
+            ))
+        except Exception as exc:
+            from translator_core.models import JobResult
+            result = JobResult(False, f"Falha na tradução local: {exc}")
+        self.finished.emit(result)
+
+
+def format_size(size_bytes: int) -> str:
+    size = max(0, size_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GB"
+
+
+def format_timestamp(value: str) -> str:
+    if not value:
+        return "-"
+    return value.replace("T", " ").replace("+00:00", " UTC")
+
+
+def theme_stylesheet(theme: str) -> str:
+    if theme == DARK_THEME:
+        colors = {
+            "background": "#151a1b",
+            "surface": "#202829",
+            "surface_alt": "#293435",
+            "text": "#eff2ea",
+            "muted": "#aeb8b0",
+            "border": "#3d4b49",
+            "accent": "#e49b4a",
+            "accent_hover": "#f0ae60",
+            "accent_text": "#1b1510",
+            "selection": "#3f5c58",
+        }
+    else:
+        colors = {
+            "background": "#f3f0e7",
+            "surface": "#fffdf7",
+            "surface_alt": "#e8e4d8",
+            "text": "#233033",
+            "muted": "#657275",
+            "border": "#c8c6bc",
+            "accent": "#c56c2e",
+            "accent_hover": "#a9541e",
+            "accent_text": "#fffaf2",
+            "selection": "#d8e8df",
+        }
+    return f"""
+        QWidget {{
+            background: {colors['background']};
+            color: {colors['text']};
+            font-family: Bahnschrift, Aptos, "Segoe UI";
+            font-size: 14px;
+        }}
+        QFrame#sidebar {{ background: {colors['surface_alt']}; border-right: 1px solid {colors['border']}; }}
+        QFrame#topbar {{ background: {colors['surface']}; border-bottom: 1px solid {colors['border']}; }}
+        QFrame#card {{ background: {colors['surface']}; border: 1px solid {colors['border']}; border-radius: 12px; }}
+        QLabel {{ background: transparent; }}
+        QLabel#brand {{ font-size: 21px; font-weight: 700; letter-spacing: 0.5px; }}
+        QLabel#eyebrow {{ color: {colors['accent']}; font-size: 11px; font-weight: 700; letter-spacing: 1.2px; }}
+        QLabel#pageTitle {{ font-size: 28px; font-weight: 700; }}
+        QLabel#subtitle, QLabel#muted {{ color: {colors['muted']}; }}
+        QLabel#metric {{ color: {colors['accent']}; font-size: 29px; font-weight: 700; }}
+        QPushButton {{
+            background: transparent; border: 1px solid transparent; border-radius: 8px;
+            padding: 9px 12px; text-align: left;
+        }}
+        QPushButton:hover {{ background: {colors['selection']}; }}
+        QPushButton:disabled {{ color: {colors['muted']}; background: transparent; border-color: transparent; }}
+        QPushButton:checked {{ background: {colors['accent']}; color: {colors['accent_text']}; font-weight: 700; }}
+        QPushButton#primary {{ background: {colors['accent']}; color: {colors['accent_text']}; font-weight: 700; }}
+        QPushButton#primary:hover {{ background: {colors['accent_hover']}; }}
+        QPushButton#primary:disabled {{ background: {colors['surface_alt']}; color: {colors['muted']}; }}
+        QPushButton#danger {{ border-color: {colors['accent']}; color: {colors['accent']}; }}
+        QPushButton#danger:hover {{ background: {colors['selection']}; }}
+        QComboBox, QLineEdit, QSpinBox {{
+            background: {colors['surface']}; color: {colors['text']};
+            border: 1px solid {colors['border']}; border-radius: 7px; padding: 8px 10px;
+            selection-background-color: {colors['selection']};
+        }}
+        QComboBox:hover, QLineEdit:hover, QSpinBox:hover {{ border-color: {colors['accent']}; }}
+        QComboBox:focus, QLineEdit:focus, QSpinBox:focus {{ border: 1px solid {colors['accent']}; }}
+        QComboBox::drop-down {{ border: 0; width: 30px; }}
+        QComboBox QAbstractItemView {{
+            background: {colors['surface']}; color: {colors['text']};
+            border: 1px solid {colors['border']}; outline: 0;
+            selection-background-color: {colors['selection']}; selection-color: {colors['text']};
+            padding: 4px;
+        }}
+        QComboBox QAbstractItemView::item {{ min-height: 30px; padding: 4px 8px; }}
+        QComboBox QAbstractItemView::item:hover {{ background: {colors['selection']}; color: {colors['text']}; }}
+        QCheckBox {{ background: transparent; spacing: 9px; padding: 6px; border-radius: 6px; }}
+        QCheckBox:hover {{ background: {colors['selection']}; }}
+        QTableWidget {{ background: {colors['surface']}; border: 1px solid {colors['border']}; border-radius: 8px; gridline-color: {colors['border']}; }}
+        QHeaderView::section {{ background: {colors['surface_alt']}; border: 0; border-bottom: 1px solid {colors['border']}; padding: 8px; font-weight: 700; }}
+        QTableWidget::item {{ padding: 8px; }}
+        QTableWidget::item:selected {{ background: {colors['selection']}; color: {colors['text']}; }}
+    """
+
+
+class Card(QFrame):
+    def __init__(self, title: str, value: str, description: str) -> None:
+        super().__init__()
+        self.setObjectName("card")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(5)
+        title_label = QLabel(title)
+        title_label.setObjectName("muted")
+        value_label = QLabel(value)
+        value_label.setObjectName("metric")
+        description_label = QLabel(description)
+        description_label.setObjectName("muted")
+        description_label.setWordWrap(True)
+        layout.addWidget(title_label)
+        layout.addWidget(value_label)
+        layout.addWidget(description_label)
+        layout.addStretch()
+
+
+class ProjectPathInput(QLineEdit):
+    project_dropped = Signal(str)
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:
+        paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
+        selected = next((path for path in paths if path.is_dir()), None)
+        if selected is None:
+            selected = next((path.parent for path in paths if path.is_file()), None)
+        if selected is not None:
+            self.project_dropped.emit(str(selected))
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+
+class ProjectDelegate(QStyledItemDelegate):
+    def sizeHint(self, option, index) -> QSize:
+        view = self.parent()
+        return QSize(216, 165) if view.viewMode() == QListWidget.IconMode else QSize(500, 68)
+
+    def paint(self, painter, option, index) -> None:
+        data = index.data(Qt.UserRole + 1) or {}
+        grid = self.parent().viewMode() == QListWidget.IconMode
+        selected = bool(option.state & QStyle.State_Selected)
+        dark = self.parent().window().theme == DARK_THEME
+        surface = QColor("#293435" if dark else "#fffdf7")
+        border = QColor("#e49b4a" if selected else ("#455553" if dark else "#d2cec3"))
+        text = QColor("#eff2ea" if dark else "#233033")
+        muted = QColor("#aeb8b0" if dark else "#657275")
+        accent = QColor(data.get("color", "#bd79a1"))
+        rect = option.rect.adjusted(5, 5, -5, -5)
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(border)
+        painter.setBrush(surface)
+        painter.drawRoundedRect(rect, 8, 8)
+        painter.fillRect(QRect(rect.left() + 1, rect.top() + 9, 4, max(0, rect.height() - 18)), accent)
+        icon = index.data(Qt.DecorationRole)
+        icon_size = 46 if grid else 38
+        icon_x = rect.left() + 16
+        icon_y = rect.top() + (14 if grid else (rect.height() - icon_size) // 2)
+        if isinstance(icon, QIcon) and not icon.isNull():
+            icon.paint(painter, QRect(icon_x, icon_y, icon_size, icon_size))
+        title_font = QFont(option.font)
+        title_font.setBold(True)
+        painter.setFont(title_font)
+        painter.setPen(text)
+        name = str(data.get("name", "Projeto"))
+        if grid:
+            title_rect = QRect(rect.left() + 16, rect.top() + 66, rect.width() - 30, 23)
+            painter.drawText(title_rect, Qt.AlignLeft | Qt.AlignVCenter, painter.fontMetrics().elidedText(name, Qt.ElideRight, title_rect.width()))
+            painter.setFont(option.font)
+            painter.setPen(muted)
+            painter.drawText(QRect(rect.left() + 16, rect.top() + 91, rect.width() - 30, 20), Qt.AlignLeft | Qt.AlignVCenter, str(data.get("engine", "")))
+            painter.drawText(QRect(rect.left() + 16, rect.top() + 114, rect.width() - 30, 20), Qt.AlignLeft | Qt.AlignVCenter, str(data.get("status", "")))
+            painter.drawText(QRect(rect.left() + 16, rect.top() + 136, rect.width() - 30, 18), Qt.AlignLeft | Qt.AlignVCenter, str(data.get("memory", "")))
+        else:
+            left = rect.left() + 68
+            available = max(80, rect.width() - 80)
+            title_rect = QRect(left, rect.top() + 8, available, 22)
+            painter.drawText(title_rect, Qt.AlignLeft | Qt.AlignVCenter, painter.fontMetrics().elidedText(name, Qt.ElideRight, available))
+            painter.setFont(option.font)
+            painter.setPen(muted)
+            details = "   |   ".join(str(data.get(k, "")) for k in ("engine", "status", "memory"))
+            details_rect = QRect(left, rect.top() + 32, available, 21)
+            painter.drawText(details_rect, Qt.AlignLeft | Qt.AlignVCenter, painter.fontMetrics().elidedText(details, Qt.ElideRight, available))
+        painter.restore()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.settings = QSettings("InterfaceTradutores", "PySide6Preview")
+        self.theme = str(self.settings.value(THEME_KEY, LIGHT_THEME))
+        self.memory_rows: list[RenpyTranslationMemoryInfo] = []
+        self.nav_buttons: list[QPushButton] = []
+        try:
+            self.projects = json.loads(str(self.settings.value("library/projects", "[]")))
+            if not isinstance(self.projects, list):
+                self.projects = []
+        except (ValueError, TypeError):
+            self.projects = []
+        try:
+            self.game_folders = json.loads(str(self.settings.value("library/folders", "[]")))
+            if not isinstance(self.game_folders, list):
+                self.game_folders = []
+            self.game_folders = [p for p in self.game_folders if isinstance(p, str)]
+        except (ValueError, TypeError):
+            self.game_folders = []
+        self.scan_thread: QThread | None = None
+        self.export_thread: QThread | None = None
+        self.import_thread: QThread | None = None
+        self.translation_thread: QThread | None = None
+        self.translation_cancel = threading.Event()
+        self.automatic_flow = False
+        self.generated_path: Path | None = None
+        self.export_project: str | None = None
+        self.game_process = None
+        self.game_project: Path | None = None
+        self.game_started_at = 0.0
+        self.game_timer = QTimer(self)
+        self.game_timer.setInterval(1000)
+        self.game_timer.timeout.connect(self.check_preparation_game)
+
+        self.setWindowTitle(f"{APP_NAME} - {APP_VERSION}")
+        self.resize(1180, 760)
+        self.setMinimumSize(960, 620)
+        self.setAcceptDrops(True)
+        self._build_ui()
+        self.apply_theme(self.theme)
+        self.refresh_memory_data()
+        self.refresh_library()
+        self.start_library_scan()
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QHBoxLayout(root)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(236)
+        sidebar_layout = QVBoxLayout(sidebar)
+        sidebar_layout.setContentsMargins(18, 20, 18, 18)
+        sidebar_layout.setSpacing(6)
+        brand = QLabel("INTERFACE\nTRADUTORES")
+        brand.setObjectName("brand")
+        sidebar_layout.addWidget(brand)
+        caption = QLabel("APLICATIVO DE TRADUÇÃO")
+        caption.setObjectName("eyebrow")
+        sidebar_layout.addWidget(caption)
+        sidebar_layout.addSpacing(20)
+
+        self.stack = QStackedWidget()
+        pages = [
+            ("Visão geral", self._build_overview_page()),
+            ("Projeto", self._build_project_page()),
+            ("Exportar", self._build_export_page()),
+            ("Importar", self._build_import_page()),
+            ("Memórias Ren'Py", self._build_memory_page()),
+            ("Configurações", self._build_settings_page()),
+        ]
+        for index, (label, page) in enumerate(pages):
+            button = QPushButton(label)
+            button.setCheckable(True)
+            button.clicked.connect(lambda _checked=False, item=index: self.show_page(item))
+            sidebar_layout.addWidget(button)
+            self.nav_buttons.append(button)
+            self.stack.addWidget(page)
+        sidebar_layout.addStretch()
+        preview_note = QLabel("Ren'Py · RPG Maker · Unity")
+        preview_note.setObjectName("muted")
+        preview_note.setWordWrap(True)
+        sidebar_layout.addWidget(preview_note)
+        layout.addWidget(sidebar)
+
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
+        topbar = QFrame()
+        topbar.setObjectName("topbar")
+        topbar_layout = QHBoxLayout(topbar)
+        topbar_layout.setContentsMargins(26, 13, 26, 13)
+        self.breadcrumb = QLabel("VISÃO GERAL")
+        self.breadcrumb.setObjectName("eyebrow")
+        topbar_layout.addWidget(self.breadcrumb)
+        topbar_layout.addStretch()
+        self.theme_button = QPushButton()
+        self.theme_button.setAccessibleName("Alternar tema claro e escuro")
+        self.theme_button.clicked.connect(self.toggle_theme)
+        topbar_layout.addWidget(self.theme_button)
+        content_layout.addWidget(topbar)
+        content_layout.addWidget(self.stack, 1)
+        layout.addWidget(content, 1)
+        self.show_page(0)
+
+    def _page_shell(self, title: str, subtitle: str) -> tuple[QWidget, QVBoxLayout]:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(34, 28, 34, 30)
+        layout.setSpacing(16)
+        title_label = QLabel(title)
+        title_label.setObjectName("pageTitle")
+        subtitle_label = QLabel(subtitle)
+        subtitle_label.setObjectName("subtitle")
+        subtitle_label.setWordWrap(True)
+        layout.addWidget(title_label)
+        layout.addWidget(subtitle_label)
+        return page, layout
+
+    def _build_overview_page(self) -> QWidget:
+        page, layout = self._page_shell(
+            "Seu estúdio de tradução.",
+            "Uma nova interface PySide6 está sendo migrada em paralelo para preservar o fluxo estável atual.",
+        )
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(14)
+        self.memory_count_card = Card("MEMÓRIAS REN'PY", "-", "Memórias persistentes disponíveis.")
+        self.phrase_count_card = Card("FALAS SALVAS", "-", "Traduções disponíveis para reaproveitamento.")
+        grid.addWidget(self.memory_count_card, 0, 0)
+        grid.addWidget(self.phrase_count_card, 0, 1)
+        layout.addLayout(grid)
+        toolbar = QHBoxLayout()
+        library_title = QLabel("PROJETOS")
+        library_title.setObjectName("eyebrow")
+        toolbar.addWidget(library_title)
+        toolbar.addStretch()
+        self.scan_button = QPushButton("Atualizar jogos")
+        self.scan_button.clicked.connect(self.start_library_scan)
+        toolbar.addWidget(self.scan_button)
+        add_project = QPushButton("+ Adicionar projeto")
+        add_project.clicked.connect(lambda: self.show_page(1))
+        toolbar.addWidget(add_project)
+        grid_button = QPushButton("▦")
+        grid_button.setToolTip("Exibir projetos em grade")
+        grid_button.clicked.connect(lambda: self.set_library_view(True))
+        toolbar.addWidget(grid_button)
+        list_button = QPushButton("☰")
+        list_button.setToolTip("Exibir projetos em lista")
+        list_button.clicked.connect(lambda: self.set_library_view(False))
+        toolbar.addWidget(list_button)
+        layout.addLayout(toolbar)
+        self.library_status = QLabel("Adicione pastas de jogos em Configurações para descobri-los automaticamente.")
+        self.library_status.setObjectName("muted")
+        self.library_status.setWordWrap(True)
+        layout.addWidget(self.library_status)
+        self.library = QListWidget()
+        self.library.setItemDelegate(ProjectDelegate(self.library))
+        self.library.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.library.customContextMenuRequested.connect(self.library_context_menu)
+        self.library.itemDoubleClicked.connect(self.launch_library_game)
+        self.library.setSelectionMode(QAbstractItemView.SingleSelection)
+        layout.addWidget(self.library, 1)
+        self.set_library_view(str(self.settings.value("library/view", "grid")) == "grid")
+        next_card = QFrame()
+        next_card.setObjectName("card")
+        next_layout = QVBoxLayout(next_card)
+        next_layout.setContentsMargins(20, 18, 20, 18)
+        heading = QLabel("PRIMEIRO MARCO DA MIGRAÇÃO")
+        heading.setObjectName("eyebrow")
+        text = QLabel(
+            "A tela de Memórias Ren'Py já usa os dados reais do aplicativo. "
+            "Selecione-a no menu para testar a listagem, backup e exclusão segura."
+        )
+        text.setWordWrap(True)
+        next_layout.addWidget(heading)
+        next_layout.addWidget(text)
+        # The project list is the main action area on the overview screen.
+        quick_button = QPushButton("Selecionar projeto e exportar")
+        quick_button.setObjectName("primary")
+        quick_button.clicked.connect(lambda: self.show_page(2))
+        layout.addWidget(quick_button, alignment=Qt.AlignLeft)
+        return page
+
+    def set_library_view(self, grid: bool) -> None:
+        self.library.setViewMode(QListWidget.IconMode if grid else QListWidget.ListMode)
+        self.library.setIconSize(QSize(64, 64) if grid else QSize(32, 32))
+        self.library.setGridSize(QSize(226, 180) if grid else QSize())
+        self.library.setResizeMode(QListWidget.Adjust)
+        self.library.setWordWrap(True)
+        self.settings.setValue("library/view", "grid" if grid else "list")
+
+    def start_library_scan(self) -> None:
+        if self.scan_thread is not None:
+            return
+        if not self.game_folders:
+            self.library_status.setText("Adicione pastas de jogos em Configurações para descobri-los automaticamente.")
+            self.refresh_library()
+            return
+        self.scan_button.setEnabled(False)
+        self.library_status.setText("Procurando jogos nas pastas configuradas...")
+        self.scan_thread = QThread(self)
+        self.scan_worker = LibraryScanWorker(list(self.game_folders))
+        self.scan_worker.moveToThread(self.scan_thread)
+        self.scan_thread.started.connect(self.scan_worker.run)
+        self.scan_worker.finished.connect(self.library_scan_complete)
+        self.scan_worker.finished.connect(self.scan_thread.quit)
+        self.scan_worker.finished.connect(self.scan_worker.deleteLater)
+        self.scan_thread.finished.connect(lambda: setattr(self, "scan_thread", None))
+        self.scan_thread.finished.connect(self.scan_thread.deleteLater)
+        self.scan_thread.start()
+
+    def library_scan_complete(self, result: object) -> None:
+        found, warnings = result
+        known = {os.path.normcase(str(entry.get("path", ""))) for entry in self.projects if isinstance(entry, dict)}
+        added = 0
+        for path, engine in found:
+            key = os.path.normcase(path)
+            if key not in known:
+                self.projects.append({"path": path, "engine": engine, "translated": False})
+                known.add(key)
+                added += 1
+        if added:
+            self.settings.setValue("library/projects", json.dumps(self.projects, ensure_ascii=False))
+        self.refresh_library()
+        self.scan_button.setEnabled(True)
+        summary = f"Busca concluída: {len(found)} jogo(s) encontrado(s), {added} adicionado(s)."
+        if warnings:
+            summary += f" Não foi possível acessar {len(warnings)} pasta(s)."
+            self.library_status.setToolTip("\n".join(warnings))
+        else:
+            self.library_status.setToolTip("")
+        self.library_status.setText(summary)
+
+    def remember_project(self, path: str, engine: str, translated: bool = False) -> None:
+        resolved = str(Path(path).resolve())
+        entry = next((p for p in self.projects if isinstance(p, dict) and p.get("path") == resolved), None)
+        if entry is None:
+            entry = {"path": resolved, "engine": engine, "translated": False}
+            self.projects.append(entry)
+        entry["engine"] = engine
+        if translated:
+            entry["translated"] = True
+        self.settings.setValue("library/projects", json.dumps(self.projects, ensure_ascii=False))
+        self.refresh_library()
+
+    def refresh_library(self) -> None:
+        self.library.clear()
+        provider = QFileIconProvider()
+        for entry in self.projects:
+            if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                continue
+            path = Path(entry["path"])
+            engine = str(entry.get("engine", "renpy"))
+            version = detectar_versao_renpy(path) if engine == "renpy" and path.is_dir() else None
+            memory = (translation_memory_root() / f"{_memory_game_key(path)}.json").is_file() if engine == "renpy" else False
+            status = "Traduzido neste app" if entry.get("translated") else "Tradução não confirmada"
+            item = QListWidgetItem(path.name)
+            item.setData(Qt.UserRole, entry)
+            item.setData(Qt.UserRole + 1, {
+                "name": path.name,
+                "engine": f"{engine.upper()}  {version or ''}".strip(),
+                "status": status,
+                "memory": f"Memória: {'sim' if memory else 'não'}",
+                "color": {"renpy": "#cf70a7", "rpgm": "#5c95c9", "unity": "#df8a43"}.get(engine, "#999999"),
+            })
+            item.setToolTip(str(path))
+            item.setForeground(QColor({"renpy": "#cf70a7", "rpgm": "#5c95c9", "unity": "#df8a43"}.get(engine, "#999999")))
+            exe = detectar_executavel_jogo(path) if path.is_dir() else None
+            if exe:
+                item.setIcon(provider.icon(QFileInfo(str(exe))))
+            self.library.addItem(item)
+
+    def select_library_project(self, item: QListWidgetItem) -> None:
+        entry = item.data(Qt.UserRole)
+        path = Path(entry["path"])
+        if not path.is_dir():
+            QMessageBox.warning(self, "Projeto", f"Pasta não encontrada:\n{path}")
+            return
+        self.project_input.setText(str(path))
+        index = self.engine_combo.findData(entry.get("engine"))
+        if index >= 0:
+            self.engine_combo.setCurrentIndex(index)
+        self.show_page(1)
+
+    def launch_library_game(self, item: QListWidgetItem) -> None:
+        entry = item.data(Qt.UserRole)
+        project = Path(entry["path"])
+        if not project.is_dir():
+            QMessageBox.warning(self, "Abrir jogo", f"Pasta do projeto não encontrada:\n{project}")
+            return
+        try:
+            executable = detectar_executavel_jogo(project)
+            if executable is None:
+                selected, _ = QFileDialog.getOpenFileName(self, "Selecione o executável do jogo", str(project))
+                if not selected:
+                    return
+                executable = Path(selected)
+            abrir_processo_jogo(executable, project)
+        except (OSError, ValueError, RuntimeError) as exc:
+            QMessageBox.warning(self, "Abrir jogo", f"Não foi possível iniciar o jogo:\n{exc}")
+
+    def library_context_menu(self, position) -> None:
+        item = self.library.itemAt(position)
+        if item is None:
+            return
+        entry = item.data(Qt.UserRole)
+        path = Path(entry["path"])
+        menu = QMenu(self)
+        select = menu.addAction("Abrir projeto no aplicativo")
+        folder = menu.addAction("Abrir pasta")
+        remove = menu.addAction("Remover da biblioteca")
+        trash = menu.addAction("Mover pasta do projeto para a lixeira")
+        action = menu.exec(self.library.mapToGlobal(position))
+        if action == select:
+            self.select_library_project(item)
+        elif action == folder:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        elif action == trash:
+            if not path.is_dir() or path.is_symlink() or path == Path(path.anchor) or path == Path.home():
+                QMessageBox.warning(self, "Excluir projeto", "Não é possível mover esta pasta para a lixeira.")
+                return
+            if QMessageBox.warning(self, "Mover projeto para a lixeira", f"Mover a pasta inteira e todo o seu conteúdo para a lixeira?\n\n{path}\n\nA memória de tradução será mantida.", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            if not QFile.moveToTrash(str(path)):
+                QMessageBox.warning(self, "Excluir projeto", "Não foi possível mover a pasta para a lixeira. Nenhuma exclusão permanente foi tentada.")
+                return
+            self.projects.remove(entry)
+        elif action == remove:
+            self.projects.remove(entry)
+        else:
+            return
+        self.settings.setValue("library/projects", json.dumps(self.projects, ensure_ascii=False))
+        self.refresh_library()
+
+    def _build_project_page(self) -> QWidget:
+        page, layout = self._page_shell("Projeto", "Escolha a engine e a pasta do jogo para começar.")
+        layout.addWidget(QLabel("Engine"))
+        self.engine_combo = QComboBox()
+        for label, value in (("Ren'Py", "renpy"), ("RPG Maker", "rpgm"), ("Unity", "unity")):
+            self.engine_combo.addItem(label, value)
+        layout.addWidget(self.engine_combo)
+        self.unity_tables = QComboBox()
+        self.unity_tables.addItem("Unity: arquivos textuais, sem tabela", "")
+        layout.addWidget(self.unity_tables)
+        detect_tables = QPushButton("Detectar tabelas de idioma Unity")
+        detect_tables.clicked.connect(self.detect_unity_tables)
+        layout.addWidget(detect_tables, alignment=Qt.AlignLeft)
+        layout.addWidget(QLabel("Pasta do projeto"))
+        row = QHBoxLayout()
+        self.project_input = ProjectPathInput()
+        self.project_input.setPlaceholderText("Arraste a pasta do jogo aqui ou selecione-a")
+        self.project_input.project_dropped.connect(self.set_dropped_project)
+        row.addWidget(self.project_input, 1)
+        browse = QPushButton("Selecionar pasta")
+        browse.clicked.connect(self.pick_project)
+        row.addWidget(browse)
+        layout.addLayout(row)
+        note = QLabel("Ferramentas de preparação, incluindo UnRen e Buzz, continuam disponíveis na versão estável.")
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        guide = QLabel("Para gerar os arquivos de tradução: abra o launcher Ren'Py, selecione o jogo e use Generate Translations. Informe o mesmo nome configurado neste aplicativo (padrão: portuguese). O launcher criará a pasta em game/tl/.")
+        guide.setWordWrap(True)
+        layout.addWidget(guide)
+        prep = QHBoxLayout()
+        for label, action in (("Detectar versão Ren'Py", self.detect_renpy_version), ("Executar UnRen", self.run_unren_folder), ("Abrir launcher Ren'Py", self.open_renpy_launcher)):
+            button = QPushButton(label)
+            button.clicked.connect(action)
+            prep.addWidget(button)
+        layout.addLayout(prep)
+        self.preparation_status = QLabel("Preparação Ren'Py: selecione o projeto.")
+        self.preparation_status.setObjectName("muted")
+        self.preparation_status.setWordWrap(True)
+        layout.addWidget(self.preparation_status)
+        game_actions = QHBoxLayout()
+        for label, action in (("Abrir jogo para preparação", self.open_game_for_preparation), ("Abrir pasta do projeto", self.open_project_folder), ("Launcher manual", self.open_manual_launcher)):
+            button = QPushButton(label)
+            button.clicked.connect(action)
+            game_actions.addWidget(button)
+        game_actions.addStretch()
+        layout.addLayout(game_actions)
+        go = QPushButton("Continuar para exportação")
+        go.setObjectName("primary")
+        go.clicked.connect(lambda: self.show_page(2))
+        layout.addWidget(go, alignment=Qt.AlignLeft)
+        layout.addStretch()
+        return page
+
+    def _build_export_page(self) -> QWidget:
+        page, layout = self._page_shell("Exportar textos", "Gere o TXT para tradução usando o projeto selecionado.")
+        self.project_summary = QLabel()
+        self.project_summary.setWordWrap(True)
+        layout.addWidget(self.project_summary)
+        choose = QPushButton("Escolher ou alterar projeto")
+        choose.clicked.connect(lambda: self.show_page(1))
+        layout.addWidget(choose, alignment=Qt.AlignLeft)
+        self.reuse_check = QCheckBox("Reaproveitar traduções anteriores (Ren'Py)")
+        self.reuse_check.setChecked(True)
+        layout.addWidget(self.reuse_check)
+        self.export_button = QPushButton("Exportar textos")
+        self.export_button.setObjectName("primary")
+        self.export_button.clicked.connect(self.start_export)
+        layout.addWidget(self.export_button, alignment=Qt.AlignLeft)
+        auto_button = QPushButton("Exportar + traduzir + importar automaticamente")
+        auto_button.clicked.connect(self.start_automatic_flow)
+        layout.addWidget(auto_button, alignment=Qt.AlignLeft)
+        self.export_status = QLabel("O TXT será salvo no workspace da engine.")
+        self.export_status.setObjectName("muted")
+        self.export_status.setWordWrap(True)
+        self.export_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.export_status)
+        self.open_export_button = QPushButton("Abrir TXT gerado")
+        self.open_export_button.setEnabled(False)
+        self.open_export_button.clicked.connect(self.open_export)
+        layout.addWidget(self.open_export_button, alignment=Qt.AlignLeft)
+        self.open_export_folder_button = QPushButton("Abrir pasta do TXT")
+        self.open_export_folder_button.setEnabled(False)
+        self.open_export_folder_button.clicked.connect(self.open_export_folder)
+        layout.addWidget(self.open_export_folder_button, alignment=Qt.AlignLeft)
+        translation_row = QHBoxLayout()
+        self.ollama_model = QLineEdit(str(self.settings.value("ollama/model", DEFAULT_MODEL)))
+        self.ollama_model.setPlaceholderText("Modelo Ollama")
+        translation_row.addWidget(self.ollama_model, 1)
+        self.translate_button = QPushButton("Traduzir com Ollama")
+        self.translate_button.clicked.connect(self.start_local_translation)
+        translation_row.addWidget(self.translate_button)
+        self.cancel_translate_button = QPushButton("Cancelar tradução")
+        self.cancel_translate_button.setEnabled(False)
+        self.cancel_translate_button.clicked.connect(self.cancel_local_translation)
+        translation_row.addWidget(self.cancel_translate_button)
+        layout.addLayout(translation_row)
+        split_row = QHBoxLayout()
+        split_row.addWidget(QLabel("Partes:"))
+        self.parts_count = QSpinBox()
+        self.parts_count.setRange(2, 999)
+        self.parts_count.setValue(4)
+        split_row.addWidget(self.parts_count)
+        self.split_button = QPushButton("Dividir TXT")
+        self.split_button.clicked.connect(self.split_export)
+        split_row.addWidget(self.split_button)
+        self.join_button = QPushButton("Juntar partes traduzidas")
+        self.join_button.clicked.connect(self.join_export)
+        split_row.addWidget(self.join_button)
+        split_row.addStretch()
+        layout.addLayout(split_row)
+        self.keep_parts_check = QCheckBox("Manter partes após juntar")
+        layout.addWidget(self.keep_parts_check)
+        layout.addStretch()
+        return page
+
+    def start_local_translation(self) -> None:
+        if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None:
+            QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar.")
+            return
+        if not self.generated_path or not self.generated_path.is_file():
+            QMessageBox.warning(self, "Tradução local", "Exporte os textos antes de iniciar a tradução local.")
+            return
+        model = self.ollama_model.text().strip()
+        if not model:
+            QMessageBox.warning(self, "Tradução local", "Informe o nome do modelo Ollama.")
+            return
+        self.settings.setValue("ollama/model", model)
+        self.translation_cancel.clear()
+        self.translate_button.setEnabled(False)
+        self.export_button.setEnabled(False)
+        self.cancel_translate_button.setEnabled(True)
+        self.export_status.setText("Traduzindo com Ollama...")
+        self.translation_thread = QThread(self)
+        self.translation_worker = LocalTranslationWorker(self.generated_path, model, self.translation_cancel)
+        self.translation_worker.moveToThread(self.translation_thread)
+        self.translation_thread.started.connect(self.translation_worker.run)
+        self.translation_worker.progress.connect(lambda done, total: self.export_status.setText(f"Traduzindo: {done}/{total} linhas"))
+        self.translation_worker.finished.connect(self.local_translation_complete)
+        self.translation_worker.finished.connect(self.translation_thread.quit)
+        self.translation_worker.finished.connect(self.translation_worker.deleteLater)
+        self.translation_thread.finished.connect(lambda: setattr(self, "translation_thread", None))
+        self.translation_thread.finished.connect(self.translation_thread.deleteLater)
+        self.translation_thread.start()
+
+    def cancel_local_translation(self) -> None:
+        self.translation_cancel.set()
+        self.export_status.setText("Cancelamento solicitado. Aguarde o bloco atual terminar.")
+
+    def local_translation_complete(self, result: object) -> None:
+        self.translate_button.setEnabled(True)
+        self.export_button.setEnabled(True)
+        self.cancel_translate_button.setEnabled(False)
+        self.export_status.setText("\n".join([result.message, *result.warnings]))
+        if result.success and result.generated_files:
+            self.translated_input.setText(result.generated_files[0])
+            if self.automatic_flow:
+                self.translation_thread.finished.connect(lambda: QTimer.singleShot(0, self.start_import))
+            else:
+                QMessageBox.information(self, "Tradução local", "Tradução concluída. O TXT traduzido foi selecionado na tela Importar.")
+        elif not result.success:
+            self.automatic_flow = False
+            QMessageBox.warning(self, "Tradução local", result.message)
+
+    def split_export(self) -> None:
+        if not self.generated_path or not self.generated_path.is_file():
+            QMessageBox.warning(self, "Dividir TXT", "Exporte os textos antes de dividir.")
+            return
+        folder = downloads_directory()
+        if (folder / MANIFEST_FILENAME).exists() or any(folder.glob("parte_*.txt")):
+            QMessageBox.warning(self, "Dividir TXT", "Já existem partes ou um manifesto em Downloads. Guarde ou remova esses arquivos antes de criar outra divisão.")
+            return
+        try:
+            parts = split_text_file(self.generated_path, folder, self.parts_count.value(), engine=self.export_engine, target_path=self.generated_path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Dividir TXT", str(exc))
+            return
+        QMessageBox.information(self, "Divisão concluída", f"{len(parts)} partes criadas em:\n{folder}")
+
+    def join_export(self) -> None:
+        if not self.generated_path:
+            QMessageBox.warning(self, "Juntar partes", "Exporte os textos antes de juntar.")
+            return
+        remove = not self.keep_parts_check.isChecked()
+        if QMessageBox.question(self, "Juntar partes", f"Substituir o TXT em:\n{self.generated_path}\n\n" + ("As partes usadas serão removidas." if remove else "As partes serão mantidas."), QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            parts, removed = merge_parts_into_target(downloads_directory(), self.generated_path, cleanup=remove, require_manifest=True)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Juntar partes", str(exc))
+            return
+        self.translated_input.setText(str(self.generated_path))
+        QMessageBox.information(self, "Junção concluída", f"{len(parts)} partes unidas em:\n{self.generated_path}\nPartes removidas: {removed}")
+
+    def _build_import_page(self) -> QWidget:
+        page, layout = self._page_shell("Importar tradução", "Selecione o TXT traduzido para aplicar ao projeto exportado neste preview.")
+        self.import_summary = QLabel("Exporte um projeto antes de importar.")
+        self.import_summary.setWordWrap(True)
+        layout.addWidget(self.import_summary)
+        row = QHBoxLayout()
+        self.translated_input = QLineEdit()
+        self.translated_input.setPlaceholderText("Selecione o TXT traduzido")
+        row.addWidget(self.translated_input, 1)
+        browse = QPushButton("Selecionar TXT")
+        browse.clicked.connect(self.pick_translated_txt)
+        row.addWidget(browse)
+        layout.addLayout(row)
+        self.backup_check = QCheckBox("Criar backup dos arquivos do jogo antes de importar")
+        self.backup_check.setChecked(self.settings.value("import/create_backup", True, type=bool))
+        self.backup_check.toggled.connect(lambda checked: self.settings.setValue("import/create_backup", checked))
+        layout.addWidget(self.backup_check)
+        self.force_language_check = QCheckBox("Aplicar force_language.rpy após importar")
+        self.force_language_check.setChecked(self.settings.value("import/apply_force_language", False, type=bool))
+        self.force_language_check.toggled.connect(lambda checked: self.settings.setValue("import/apply_force_language", checked))
+        layout.addWidget(self.force_language_check)
+        self.import_button = QPushButton("Validar e importar")
+        self.import_button.setObjectName("primary")
+        self.import_button.clicked.connect(self.start_import)
+        layout.addWidget(self.import_button, alignment=Qt.AlignLeft)
+        self.import_status = QLabel("")
+        self.import_status.setWordWrap(True)
+        self.import_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.import_status)
+        self.import_log_path = None
+        self.open_import_log_button = QPushButton("Abrir log da importação")
+        self.open_import_log_button.setEnabled(False)
+        self.open_import_log_button.clicked.connect(self.open_import_log)
+        layout.addWidget(self.open_import_log_button, alignment=Qt.AlignLeft)
+        self.open_imported_game_button = QPushButton("Abrir jogo")
+        self.open_imported_game_button.setEnabled(False)
+        self.open_imported_game_button.clicked.connect(self.open_imported_game)
+        layout.addWidget(self.open_imported_game_button, alignment=Qt.AlignLeft)
+        layout.addStretch()
+        return page
+
+    def open_import_log(self) -> None:
+        if self.import_log_path and Path(self.import_log_path).is_file():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.import_log_path)))
+
+    def open_imported_game(self) -> None:
+        if not self.export_project:
+            return
+        project = Path(self.export_project)
+        executable = detectar_executavel_jogo(project)
+        if executable is None:
+            selected, _ = QFileDialog.getOpenFileName(self, "Selecione o executável do jogo", str(project))
+            if not selected:
+                return
+            executable = Path(selected)
+        try:
+            abrir_processo_jogo(executable, project)
+        except (OSError, ValueError, RuntimeError) as exc:
+            QMessageBox.warning(self, "Abrir jogo", str(exc))
+
+    def pick_translated_txt(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Selecione o TXT traduzido", self.translated_input.text(), "Arquivos de texto (*.txt)")
+        if path:
+            self.translated_input.setText(path)
+
+    def start_import(self) -> None:
+        self.automatic_flow = False
+        if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None:
+            QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar.")
+            return
+        project = self.project_input.text().strip()
+        if not self.export_project or project != self.export_project or self.engine_combo.currentData() != self.export_engine:
+            QMessageBox.warning(self, "Exportação necessária", "Exporte novamente o projeto e a engine selecionados antes de importar.")
+            return
+        translated = self.translated_input.text().strip()
+        if not translated or not Path(translated).is_file():
+            QMessageBox.warning(self, "TXT traduzido", "Selecione um arquivo TXT válido.")
+            return
+        try:
+            result = pre_validar_importacao(self.export_engine, project, preview_workspace_root(), translated, renpy_language=self.export_language)
+        except Exception as exc:
+            QMessageBox.critical(self, "Pré-validação", str(exc))
+            return
+        if not result.success:
+            QMessageBox.warning(self, "Pré-validação", result.message)
+            return
+        if result.warnings:
+            answer = QMessageBox.warning(self, "Alertas na pré-validação", "\n".join(result.warnings) + "\n\nDeseja continuar?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                return
+        self.import_button.setEnabled(False)
+        self.export_button.setEnabled(False)
+        self.import_status.setText("Importando tradução. Aguarde...")
+        self.import_thread = QThread(self)
+        self.import_worker = ImportWorker(self.export_engine, project, translated, self.backup_check.isChecked(), self.export_language)
+        self.import_worker.moveToThread(self.import_thread)
+        self.import_thread.started.connect(self.import_worker.run)
+        self.import_worker.finished.connect(self.import_complete)
+        self.import_worker.finished.connect(self.import_thread.quit)
+        self.import_worker.finished.connect(self.import_worker.deleteLater)
+        self.import_thread.finished.connect(lambda: setattr(self, "import_thread", None))
+        self.import_thread.finished.connect(self.import_thread.deleteLater)
+        self.import_thread.start()
+
+    def import_complete(self, result: object) -> None:
+        self.import_button.setEnabled(True)
+        self.export_button.setEnabled(True)
+        self.import_status.setText("\n".join([result.message, *result.warnings]))
+        if result.success:
+            self.import_log_path = result.log_file
+            self.open_import_log_button.setEnabled(bool(self.import_log_path and Path(self.import_log_path).is_file()))
+            if self.force_language_check.isChecked() and self.export_engine == "renpy":
+                source = self.force_language_path.text().strip()
+                try:
+                    if not source or not Path(source).is_file():
+                        raise FileNotFoundError("Configure o arquivo force_language.rpy em Configurações.")
+                    target = Path(self.export_project) / "game" / "force_language.rpy"
+                    if target.exists() and QMessageBox.question(self, "Substituir force_language", f"Substituir o arquivo existente?\n\n{target}", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                        self.import_status.setText(self.import_status.text() + "\nforce_language não foi alterado.")
+                    else:
+                        aplicar_force_language(self.export_project, source)
+                        self.import_status.setText(self.import_status.text() + f"\nforce_language aplicado em: {target}")
+                except (OSError, ValueError) as exc:
+                    self.import_status.setText(self.import_status.text() + f"\nNão foi possível aplicar force_language: {exc}")
+            self.remember_project(self.export_project, self.export_engine, translated=True)
+            self.open_imported_game_button.setEnabled(True)
+            self.refresh_memory_data()
+            QMessageBox.information(self, "Importação concluída", self.import_status.text())
+        else:
+            QMessageBox.critical(self, "Falha na importação", result.message)
+
+    def pick_project(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Selecione a pasta do projeto", self.project_input.text())
+        if chosen:
+            self.project_input.setText(chosen)
+            self.remember_project(chosen, str(self.engine_combo.currentData()))
+
+    def detect_unity_tables(self) -> None:
+        project = self.project_input.text().strip()
+        if self.engine_combo.currentData() != "unity" or not project or not Path(project).is_dir():
+            QMessageBox.warning(self, "Unity", "Selecione a engine Unity e uma pasta de projeto válida.")
+            return
+        try:
+            candidates, warnings = detectar_tabelas_idioma_unity(project)
+        except OSError as exc:
+            QMessageBox.warning(self, "Unity", str(exc))
+            return
+        self.unity_tables.clear()
+        self.unity_tables.addItem("Unity: arquivos textuais, sem tabela", "")
+        for candidate in candidates:
+            self.unity_tables.addItem(candidate.label, candidate.candidate_id)
+        self.unity_tables_project = str(Path(project).resolve())
+        QMessageBox.information(self, "Tabelas Unity", f"{len(candidates)} tabela(s) encontrada(s).\n" + "\n".join(warnings))
+
+    def _build_settings_page(self) -> QWidget:
+        page, layout = self._page_shell("Configurações", "Defina uma vez os caminhos das ferramentas Ren'Py.")
+        default_unren = default_unren_folder()
+        saved_unren = str(self.settings.value("renpy/unren_folder", ""))
+        if saved_unren and not (Path(saved_unren) / "UnRen-forall.bat").is_file() and default_unren:
+            saved_unren = str(default_unren)
+        self.unren_path = QLineEdit(saved_unren or str(default_unren or ""))
+        self.launchers_path = QLineEdit(str(self.settings.value("renpy/launchers_root", "")))
+        default_force = default_unren_folder()
+        force_source = default_force.parent / "force_language.rpy" if default_force else Path()
+        self.force_language_path = QLineEdit(str(self.settings.value("renpy/force_language", str(force_source) if force_source.is_file() else "")))
+        layout.addWidget(QLabel("Nome do Projeto no Ren'py Launcher"))
+        self.language_input = QLineEdit(str(self.settings.value("renpy/language", "portuguese")))
+        self.language_input.setPlaceholderText("portuguese")
+        self.language_input.editingFinished.connect(lambda: self.settings.setValue("renpy/language", self.language_input.text().strip()))
+        layout.addWidget(self.language_input)
+        language_hint = QLabel("Use exatamente o nome escolhido em Generate Translations no launcher Ren'Py (a pasta criada em game/tl/).")
+        language_hint.setWordWrap(True)
+        language_hint.setObjectName("muted")
+        layout.addWidget(language_hint)
+        for title, field, key in (("Pasta do UnRen", self.unren_path, "renpy/unren_folder"), ("Pasta dos SDKs Ren'Py", self.launchers_path, "renpy/launchers_root")):
+            layout.addWidget(QLabel(title))
+            row = QHBoxLayout()
+            row.addWidget(field, 1)
+            button = QPushButton("Selecionar pasta")
+            button.clicked.connect(lambda _checked=False, widget=field, setting=key: self.select_tool_folder(widget, setting))
+            row.addWidget(button)
+            layout.addLayout(row)
+            field.editingFinished.connect(lambda widget=field, setting=key: self.settings.setValue(setting, widget.text().strip()))
+        layout.addWidget(QLabel("Arquivo force_language.rpy"))
+        force_row = QHBoxLayout()
+        force_row.addWidget(self.force_language_path, 1)
+        force_browse = QPushButton("Selecionar arquivo")
+        force_browse.clicked.connect(self.select_force_language)
+        force_row.addWidget(force_browse)
+        layout.addLayout(force_row)
+        self.force_language_path.editingFinished.connect(lambda: self.settings.setValue("renpy/force_language", self.force_language_path.text().strip()))
+        layout.addWidget(QLabel("Pastas para procurar jogos"))
+        folder_hint = QLabel("Cada pasta deve conter as pastas dos jogos diretamente. A busca ocorre ao abrir o aplicativo e ao atualizar a biblioteca.")
+        folder_hint.setWordWrap(True)
+        folder_hint.setObjectName("muted")
+        layout.addWidget(folder_hint)
+        self.game_folders_list = QListWidget()
+        self.game_folders_list.setMaximumHeight(110)
+        self.game_folders_list.addItems(self.game_folders)
+        layout.addWidget(self.game_folders_list)
+        folder_buttons = QHBoxLayout()
+        add_folder = QPushButton("Adicionar pasta de jogos")
+        add_folder.clicked.connect(self.add_game_folder)
+        folder_buttons.addWidget(add_folder)
+        remove_folder = QPushButton("Remover pasta selecionada")
+        remove_folder.clicked.connect(self.remove_game_folder)
+        folder_buttons.addWidget(remove_folder)
+        folder_buttons.addStretch()
+        layout.addLayout(folder_buttons)
+        layout.addStretch()
+        return page
+
+    def add_game_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Selecione uma pasta que contém jogos")
+        if not folder:
+            return
+        resolved = str(Path(folder).resolve())
+        if os.path.normcase(resolved) not in {os.path.normcase(p) for p in self.game_folders}:
+            self.game_folders.append(resolved)
+            self.game_folders_list.addItem(resolved)
+            self.settings.setValue("library/folders", json.dumps(self.game_folders, ensure_ascii=False))
+        self.start_library_scan()
+
+    def remove_game_folder(self) -> None:
+        index = self.game_folders_list.currentRow()
+        if index < 0:
+            return
+        self.game_folders.pop(index)
+        self.game_folders_list.takeItem(index)
+        self.settings.setValue("library/folders", json.dumps(self.game_folders, ensure_ascii=False))
+
+    def select_tool_folder(self, field: QLineEdit, key: str) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Selecione a pasta", field.text())
+        if folder:
+            field.setText(folder)
+            self.settings.setValue(key, folder)
+
+    def select_force_language(self) -> None:
+        filename, _ = QFileDialog.getOpenFileName(self, "Selecione force_language.rpy", self.force_language_path.text(), "Scripts Ren'Py (*.rpy)")
+        if filename:
+            self.force_language_path.setText(filename)
+            self.settings.setValue("renpy/force_language", filename)
+
+    def open_manual_launcher(self) -> None:
+        filename, _ = QFileDialog.getOpenFileName(self, "Selecione o launcher Ren'Py", str(self.settings.value("renpy/manual_launcher", "")))
+        if not filename:
+            return
+        self.settings.setValue("renpy/manual_launcher", filename)
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(filename)):
+            QMessageBox.warning(self, "Launcher Ren'Py", "Não foi possível abrir o launcher selecionado.")
+
+    def open_project_folder(self) -> None:
+        project = self.renpy_project()
+        if project is not None and not QDesktopServices.openUrl(QUrl.fromLocalFile(str(project))):
+            QMessageBox.warning(self, "Projeto", "Não foi possível abrir a pasta do projeto.")
+
+    def open_game_for_preparation(self) -> None:
+        project = self.renpy_project()
+        if project is None:
+            return
+        if self.game_process is not None and self.game_process.poll() is None:
+            QMessageBox.information(self, "Preparação", "A preparação deste jogo já está em andamento.")
+            return
+        exe = detectar_executavel_jogo(project)
+        if exe is None:
+            selected, _ = QFileDialog.getOpenFileName(self, "Selecione o executável do jogo", str(project))
+            if not selected:
+                return
+            exe = Path(selected)
+        try:
+            self.game_process = abrir_processo_jogo(exe, project)
+        except (OSError, ValueError, RuntimeError) as exc:
+            QMessageBox.warning(self, "Preparação", str(exc))
+            return
+        self.game_project = project
+        self.game_started_at = time.monotonic()
+        self.preparation_status.setText("Jogo iniciado. Aguardando a versão do Ren'Py para fechá-lo automaticamente...")
+        self.game_timer.start()
+
+    def check_preparation_game(self) -> None:
+        if self.game_process is None:
+            return
+        project = self.game_project
+        running = self.game_process.poll() is None
+        version = detectar_versao_renpy(project) if project else None
+        elapsed = time.monotonic() - self.game_started_at
+        if running and version and elapsed >= 3:
+            try:
+                self.game_process.terminate()
+            except OSError as exc:
+                self.game_timer.stop()
+                self.preparation_status.setText(f"Versão Ren'Py: {version}. Não foi possível fechar o jogo automaticamente: {exc}")
+                self.game_process = None
+                self.game_project = None
+                return
+            self.game_timer.stop()
+            self.preparation_status.setText(f"Versão Ren'Py: {version}. Fechamento automático solicitado.")
+            self.game_process = None
+            self.game_project = None
+            return
+        if running and elapsed < 60:
+            return
+        self.game_timer.stop()
+        self.game_process = None
+        self.game_project = None
+        if project and self.project_input.text().strip() == str(project):
+            if version:
+                self.preparation_status.setText(f"Versão Ren'Py: {version}. O jogo foi encerrado.")
+            elif running:
+                self.preparation_status.setText("Versão não encontrada após 60 segundos. O jogo continua aberto; feche-o manualmente.")
+            else:
+                self.preparation_status.setText("O jogo fechou antes de a versão ser detectada. Verifique se ele iniciou corretamente.")
+
+    def renpy_project(self) -> Path | None:
+        raw = self.project_input.text().strip()
+        if self.engine_combo.currentData() != "renpy" or not raw or not Path(raw).is_dir():
+            QMessageBox.warning(self, "Projeto Ren'Py", "Selecione a engine Ren'Py e uma pasta de projeto válida.")
+            return None
+        return Path(raw)
+
+    def detect_renpy_version(self) -> None:
+        project = self.renpy_project()
+        if project is None:
+            return
+        version = detectar_versao_renpy(project)
+        self.preparation_status.setText(f"Versão Ren'Py: {version}" if version else "Versão não encontrada. Use 'Abrir jogo para preparação' e aguarde a detecção automática.")
+
+    def run_unren_folder(self) -> None:
+        project = self.renpy_project()
+        if project is None:
+            return
+        folder = self.unren_path.text().strip()
+        if not folder or not (Path(folder) / "UnRen-forall.bat").is_file():
+            QMessageBox.information(self, "Configuração do UnRen", "Configure uma pasta válida do UnRen em Configurações.")
+            self.show_page(5)
+            return
+        self.settings.setValue("renpy/unren_folder", folder)
+        try:
+            script = executar_unren_em_pasta(project, folder)
+            self.preparation_status.setText(f"UnRen iniciado a partir de: {script.parent}")
+        except (OSError, ValueError, RuntimeError) as exc:
+            QMessageBox.warning(self, "UnRen", str(exc))
+
+    def open_renpy_launcher(self) -> None:
+        project = self.renpy_project()
+        if project is None:
+            return
+        version = detectar_versao_renpy(project)
+        if not version:
+            QMessageBox.information(self, "Versão não detectada", "A versão do jogo ainda não foi detectada. Use 'Abrir jogo para preparação' e aguarde a detecção automática.")
+            return
+        folder = self.launchers_path.text().strip()
+        if not folder or not Path(folder).is_dir():
+            QMessageBox.information(self, "Configuração dos launchers", "Configure a pasta dos SDKs Ren'Py em Configurações.")
+            self.show_page(5)
+            return
+        self.settings.setValue("renpy/launchers_root", folder)
+        launcher = selecionar_launcher_compativel(version, listar_launchers(folder))
+        if launcher is None:
+            QMessageBox.warning(self, "Launcher Ren'Py", "Nenhum launcher compatível foi encontrado para a versão detectada.")
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(launcher.exe_path))):
+            QMessageBox.warning(self, "Launcher Ren'Py", "Não foi possível abrir o launcher.")
+
+    def set_dropped_project(self, path: str) -> None:
+        self.project_input.setText(path)
+        self.remember_project(path, str(self.engine_combo.currentData()))
+        self.show_page(1)
+
+    def dragEnterEvent(self, event) -> None:
+        if self.stack.currentIndex() in (1, 2) and event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:
+        if self.stack.currentIndex() not in (1, 2):
+            event.ignore()
+            return
+        paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
+        selected = next((path for path in paths if path.is_dir()), None)
+        if selected is None:
+            selected = next((path.parent for path in paths if path.is_file()), None)
+        if selected is None:
+            event.ignore()
+            return
+        self.set_dropped_project(str(selected))
+        event.acceptProposedAction()
+
+    def start_automatic_flow(self) -> None:
+        if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None:
+            QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar.")
+            return
+        if QMessageBox.question(self, "Fluxo automático", "Exportar, traduzir com Ollama e importar no jogo? A pré-validação será exibida se houver alertas.", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.automatic_flow = True
+        self.start_export()
+
+    def start_export(self) -> None:
+        if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None:
+            QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar.")
+            return
+        project = self.project_input.text().strip()
+        if not project or not Path(project).is_dir():
+            self.automatic_flow = False
+            QMessageBox.warning(self, "Projeto", "Selecione uma pasta de projeto válida antes de exportar.")
+            self.show_page(1)
+            return
+        self.export_engine = str(self.engine_combo.currentData())
+        workspace = engine_workspace_dir(self.export_engine, preview_workspace_root())
+        if workspace.exists() and any(workspace.iterdir()):
+            if QMessageBox.question(self, "Arquivos existentes", f"A exportação pode substituir arquivos existentes em:\n{workspace}\n\nContinuar?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                self.automatic_flow = False
+                return
+        if self.export_engine == "unity":
+            selected = self.unity_tables.currentData() if getattr(self, "unity_tables_project", None) == str(Path(project).resolve()) else ""
+            set_unity_selected_table_for_project(project, selected or None)
+        self.export_language = self.language_input.text().strip()
+        self.settings.setValue("renpy/language", self.export_language)
+        self.export_project = None
+        self.pending_export_project = project
+        self.remember_project(project, self.export_engine)
+        self.open_imported_game_button.setEnabled(False)
+        self.export_button.setEnabled(False)
+        self.open_export_button.setEnabled(False)
+        self.open_export_folder_button.setEnabled(False)
+        self.generated_path = None
+        self.export_status.setText("Exportando textos. Aguarde...")
+        self.export_thread = QThread(self)
+        self.export_worker = ExportWorker(self.export_engine, project, self.reuse_check.isChecked(), self.export_language)
+        self.export_worker.moveToThread(self.export_thread)
+        self.export_thread.started.connect(self.export_worker.run)
+        self.export_worker.finished.connect(self.export_complete)
+        self.export_worker.finished.connect(self.export_thread.quit)
+        self.export_worker.finished.connect(self.export_worker.deleteLater)
+        self.export_thread.finished.connect(lambda: setattr(self, "export_thread", None))
+        self.export_thread.finished.connect(self.export_thread.deleteLater)
+        self.export_thread.start()
+
+    def export_complete(self, result: object) -> None:
+        self.export_button.setEnabled(True)
+        if not result.success:
+            self.automatic_flow = False
+            self.export_status.setText(result.message)
+            QMessageBox.warning(self, "Exportação", result.message)
+            return
+        self.generated_path = engine_workspace_dir(self.export_engine, preview_workspace_root()) / translation_filename_for_engine(self.export_engine)
+        self.export_project = self.pending_export_project
+        self.translated_input.setText(str(self.generated_path))
+        self.export_status.setText("\n".join([result.message, *result.warnings, f"TXT: {self.generated_path}"]))
+        self.open_export_button.setEnabled(self.generated_path.is_file())
+        self.open_export_folder_button.setEnabled(self.generated_path.is_file())
+        if self.automatic_flow:
+            counts = expected_new_counts_from_plan(self.generated_path.parent) if self.export_engine == "renpy" else None
+            if counts is not None and sum(counts.values()) == 0:
+                self.export_thread.finished.connect(lambda: QTimer.singleShot(0, self.start_import))
+            else:
+                self.export_thread.finished.connect(lambda: QTimer.singleShot(0, self.start_local_translation))
+
+    def open_export(self) -> None:
+        if self.generated_path and self.generated_path.is_file():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.generated_path)))
+
+    def open_export_folder(self) -> None:
+        if self.generated_path and self.generated_path.parent.is_dir():
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.generated_path.parent))):
+                QMessageBox.warning(self, "Pasta do TXT", "Não foi possível abrir a pasta do TXT.")
+
+    def closeEvent(self, event) -> None:
+        if self.translation_thread is not None and self.translation_thread.isRunning():
+            QMessageBox.information(self, "Tradução em andamento", "Cancele ou aguarde a tradução local antes de fechar.")
+            event.ignore()
+            return
+        if self.scan_thread is not None and self.scan_thread.isRunning():
+            QMessageBox.information(self, "Busca em andamento", "Aguarde a busca por jogos terminar antes de fechar.")
+            event.ignore()
+            return
+        if (self.export_thread is not None and self.export_thread.isRunning()) or (self.import_thread is not None and self.import_thread.isRunning()):
+            QMessageBox.information(self, "Exportação em andamento", "Aguarde a exportação terminar antes de fechar.")
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+    def _build_placeholder_page(self, title: str, message: str) -> QWidget:
+        page, layout = self._page_shell(title, message)
+        panel = QFrame()
+        panel.setObjectName("card")
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(22, 20, 22, 20)
+        phase = QLabel("EM MIGRAÇÃO GRADUAL")
+        phase.setObjectName("eyebrow")
+        panel_layout.addWidget(phase)
+        detail = QLabel("Esta tela será conectada ao mesmo núcleo Python já usado pela versão estável.")
+        detail.setWordWrap(True)
+        panel_layout.addWidget(detail)
+        layout.addWidget(panel)
+        layout.addStretch()
+        return page
+
+    def _build_memory_page(self) -> QWidget:
+        page, layout = self._page_shell(
+            "Memórias Ren'Py",
+            "Acompanhe e mantenha as traduções reaproveitáveis sem alterar arquivos dos jogos.",
+        )
+        location = QLabel(f"Pasta: {translation_memory_root()}")
+        location.setObjectName("muted")
+        location.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(location)
+        self.memory_table = QTableWidget(0, 6)
+        self.memory_table.setHorizontalHeaderLabels(["Jogo", "Falas", "Criada", "Atualizada", "Tamanho", "Estado"])
+        self.memory_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.memory_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.memory_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.memory_table.verticalHeader().setVisible(False)
+        header = self.memory_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        for index in range(1, 6):
+            header.setSectionResizeMode(index, QHeaderView.ResizeToContents)
+        layout.addWidget(self.memory_table, 1)
+        buttons = QHBoxLayout()
+        refresh = QPushButton("Atualizar")
+        refresh.setObjectName("primary")
+        refresh.clicked.connect(self.refresh_memory_data)
+        buttons.addWidget(refresh)
+        open_file = QPushButton("Abrir memória")
+        open_file.clicked.connect(self.open_selected_memory)
+        buttons.addWidget(open_file)
+        open_folder = QPushButton("Abrir pasta")
+        open_folder.clicked.connect(self.open_memory_folder)
+        buttons.addWidget(open_folder)
+        backup = QPushButton("Salvar cópia...")
+        backup.clicked.connect(self.backup_selected_memory)
+        buttons.addWidget(backup)
+        delete = QPushButton("Excluir selecionada")
+        delete.setObjectName("danger")
+        delete.clicked.connect(self.delete_selected_memory)
+        buttons.addWidget(delete)
+        buttons.addStretch()
+        layout.addLayout(buttons)
+        return page
+
+    def show_page(self, index: int) -> None:
+        self.stack.setCurrentIndex(index)
+        for item, button in enumerate(self.nav_buttons):
+            button.setChecked(item == index)
+        self.breadcrumb.setText(self.nav_buttons[index].text().upper())
+        if index == 2:
+            self.project_summary.setText(f"Engine: {self.engine_combo.currentText()}\nProjeto: {self.project_input.text() or '(não selecionado)'}")
+        if index == 3:
+            self.import_summary.setText(f"Projeto exportado: {self.export_project or '(nenhum)'}")
+
+    def apply_theme(self, theme: str) -> None:
+        self.theme = theme if theme in {LIGHT_THEME, DARK_THEME} else LIGHT_THEME
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(theme_stylesheet(self.theme))
+            palette = app.palette()
+            palette.setColor(QPalette.Window, QColor("#151a1b" if self.theme == DARK_THEME else "#f3f0e7"))
+            app.setPalette(palette)
+        self.theme_button.setText("☀" if self.theme == DARK_THEME else "☾")
+        self.theme_button.setToolTip("Usar tema claro" if self.theme == DARK_THEME else "Usar tema escuro")
+        self.settings.setValue(THEME_KEY, self.theme)
+
+    def toggle_theme(self) -> None:
+        self.apply_theme(DARK_THEME if self.theme == LIGHT_THEME else LIGHT_THEME)
+
+    def refresh_memory_data(self) -> None:
+        try:
+            self.memory_rows = list_translation_memories()
+        except OSError as exc:
+            QMessageBox.critical(self, "Memórias Ren'Py", f"Não foi possível listar as memórias:\n{exc}")
+            return
+        total_phrases = sum(item.entries_count for item in self.memory_rows)
+        self._update_metric_card(self.memory_count_card, str(len(self.memory_rows)))
+        self._update_metric_card(self.phrase_count_card, f"{total_phrases:,}".replace(",", "."))
+        self.memory_table.setRowCount(len(self.memory_rows))
+        for row, memory in enumerate(self.memory_rows):
+            values = [
+                memory.game_key,
+                str(memory.entries_count),
+                format_timestamp(memory.created_at),
+                format_timestamp(memory.updated_at),
+                format_size(memory.size_bytes),
+                "Íntegra" if memory.is_valid else "JSON inválido",
+            ]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setData(Qt.UserRole, str(memory.path))
+                self.memory_table.setItem(row, column, item)
+
+    @staticmethod
+    def _update_metric_card(card: Card, value: str) -> None:
+        for label in card.findChildren(QLabel):
+            if label.objectName() == "metric":
+                label.setText(value)
+                return
+
+    def selected_memory(self) -> RenpyTranslationMemoryInfo | None:
+        selected = self.memory_table.selectionModel().selectedRows()
+        if not selected:
+            QMessageBox.information(self, "Memórias Ren'Py", "Selecione uma memória na lista.")
+            return None
+        return self.memory_rows[selected[0].row()]
+
+    def open_selected_memory(self) -> None:
+        memory = self.selected_memory()
+        if memory:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(memory.path)))
+
+    def open_memory_folder(self) -> None:
+        folder = translation_memory_root()
+        folder.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def backup_selected_memory(self) -> None:
+        memory = self.selected_memory()
+        if memory is None:
+            return
+        filename, _ = QFileDialog.getSaveFileName(
+            self,
+            "Salvar cópia da memória Ren'Py",
+            str(downloads_directory() / f"{memory.game_key}.json"),
+            "Memória Ren'Py (*.json)",
+        )
+        if not filename:
+            return
+        try:
+            backup_path = backup_translation_memory(memory.path, filename)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Salvar cópia", str(exc))
+            return
+        QMessageBox.information(self, "Cópia salva", f"Memória salva em:\n{backup_path}")
+
+    def delete_selected_memory(self) -> None:
+        memory = self.selected_memory()
+        if memory is None:
+            return
+        answer = QMessageBox.warning(
+            self,
+            "Excluir memória Ren'Py",
+            (
+                f"Excluir permanentemente a memória de '{memory.game_key}'?\n\n"
+                f"Falas armazenadas: {memory.entries_count}\n"
+                "Os arquivos do jogo não serão alterados."
+            ),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            delete_translation_memory(memory.path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Excluir memória", str(exc))
+            return
+        self.refresh_memory_data()
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setFont(QFont("Bahnschrift", 10))
+    window = MainWindow()
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

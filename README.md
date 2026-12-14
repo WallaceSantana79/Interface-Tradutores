@@ -1,12 +1,31 @@
-# Interface Tradutores (v1.13)
+# Interface Tradutores
 
 Aplicação desktop em Python para simplificar o fluxo de exportação/importação de textos de jogos Ren'Py, RPGM e Unity.
+
+## Interface PySide6
+
+O aplicativo Tkinter continua disponível como referência durante a validação. A interface PySide6 inclui os fluxos básicos das três engines, seleção de tabelas Unity e o fluxo automático com Ollama. RPG Maker e Unity ainda precisam ser validados com jogos reais antes de considerar concluída a substituição. O Buzz permanece somente na interface antiga.
+
+```bash
+python qt_preview.py
+```
+
+Para gerar o executável isolado do preview no Windows:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build_windows_qt_preview.ps1 -Clean
+```
+
+O resultado fica em `dist-preview\InterfaceTradutoresPreview\InterfaceTradutoresPreview.exe` e não substitui o executável estável.
 
 ## Como executar
 
 ```bash
-python app.py
+pip install -r requirements-build.txt
+python qt_preview.py
 ```
+
+Para executar a interface antiga durante a transição, use `python app.py`.
 
 ## Dependências opcionais / runtime (modo Python)
 
@@ -23,7 +42,8 @@ O app usa o endpoint local padrão: `http://127.0.0.1:11434`.
 
 ## Onde os arquivos de trabalho ficam
 
-- Execução em Python (desenvolvimento): `workspace/` na pasta do projeto
+- PySide6 em Python ou `.exe`: `%LOCALAPPDATA%\InterfaceTradutores\workspace` no Windows
+- Interface antiga em Python (desenvolvimento): `workspace/` na pasta do projeto
 - Execução em `.exe` (empacotado): `%LOCALAPPDATA%\InterfaceTradutores\workspace`
 - Execução empacotada no Linux: `${XDG_DATA_HOME:-~/.local/share}/InterfaceTradutores/workspace`
 
@@ -36,7 +56,7 @@ O app usa o endpoint local padrão: `http://127.0.0.1:11434`.
 powershell -ExecutionPolicy Bypass -File .\scripts\build_windows.ps1 -Clean
 ```
 
-O script instala automaticamente as dependências de build (`PyInstaller` e `tkinterdnd2`) no Python ativo.
+O script instala as dependências de build, incluindo PyInstaller e PySide6, no Python ativo. O build principal utiliza a interface PySide6.
 
 Saída esperada:
 
@@ -65,21 +85,20 @@ Para executar o app distribuído no Linux, rode o binário `InterfaceTradutores`
 
 ## Fluxo no app
 
-1. Escolher o modo (`Ren'Py`, `RPGM`, `Unity` ou `Buzz`)
-2. No modo jogos: selecionar pasta do projeto (com suporte a arrastar e soltar)
-3. No modo Buzz: usar a etapa 2 para gerar legendas de vídeo/áudio
-4. (Ren'Py) opcional: detectar versão, executar UnRen e abrir launcher compatível
-5. Executar exportação
-6. Traduzir externamente e selecionar o TXT final
-7. Executar importação (com pergunta de backup)
+1. Em **Projeto**, escolher a engine (`Ren'Py`, `RPGM` ou `Unity`) e selecionar ou arrastar a pasta do jogo.
+2. No Ren'Py, preparar o jogo e gerar os arquivos de tradução pelo launcher, quando necessário.
+3. Em **Exportar**, gerar o TXT e traduzi-lo externamente ou com Ollama.
+4. Em **Importar**, selecionar o TXT traduzido, revisar as opções e importar.
 
-Na etapa 3 dos modos Ren'Py/RPGM/Unity, também existe a opção **Exportar + traduzir + importar automaticamente**.
+Na Visão geral, a biblioteca permite adicionar pastas de jogos, alternar entre grade e lista e atualizar a busca. O duplo clique tenta abrir o jogo.
+
+Na tela Exportar também existe a opção **Exportar + traduzir + importar automaticamente**.
 Ela traduz o TXT exportado localmente via Ollama, salva uma cópia traduzida no workspace e então roda a importação normal.
 Se a tradução local falhar (serviço offline, timeout, cancelamento), o app mantém o TXT exportado pronto para o fluxo manual.
 
 ### Memória de tradução Ren'Py
 
-Por padrão, a opção **Reaproveitar traduções anteriores (Ren'Py)** fica ativada na etapa 3.
+Por padrão, a opção **Reaproveitar traduções anteriores (Ren'Py)** fica ativada na tela Exportar.
 
 - Na primeira exportação de um jogo, todas as falas são incluídas no TXT.
 - Após uma importação bem-sucedida, o app salva as traduções em `%LOCALAPPDATA%\InterfaceTradutores\translation_memory\renpy`.
@@ -87,16 +106,19 @@ Por padrão, a opção **Reaproveitar traduções anteriores (Ren'Py)** fica ati
 - A importação combina as traduções reaproveitadas com as novas e atualiza a memória ao finalizar.
 - Se não houver fala nova, o fluxo automático pula a tradução local e importa diretamente a partir da memória.
 - O arquivo interno `renpy_export_plan.json`, no workspace Ren'Py, mantém a sequência completa necessária para a importação. Não edite ou remova esse arquivo entre exportar e importar.
+- A tela **Memórias Ren'Py** lista as memórias salvas com quantidade de falas, datas e tamanho. Ela permite abrir o JSON, abrir a pasta, salvar uma cópia ou excluir uma memória específica. A exclusão não altera os arquivos do jogo.
 
 O reaproveitamento usa correspondência exata do texto original protegido. Uma fala que o desenvolvedor alterou é tratada como nova, mesmo que a alteração seja pequena.
 
-Também na etapa 3 há opções para dividir/juntar TXT grande:
+Na tela Exportar há opções para dividir/juntar TXT grande:
 - **Dividir TXT gerado**: cria `parte_00.txt`, `parte_01.txt`, ... em `Downloads`.
 - Na divisão, o app também grava `parte_manifest.json` para validar segurança da junção.
 - **Juntar partes traduzidas**: lê `parte_*.txt` (incluindo variantes como `parte_00.en.pt.txt`), valida manifesto/ordem/partes faltantes e sobrescreve o TXT da engine no workspace (`all_translations.txt`, `rpgm_translations.txt` ou `unity_translations.txt`).
 - Por padrão, após juntar com sucesso, as partes usadas são removidas automaticamente. Você pode marcar **Manter partes após juntar** para preservar os arquivos.
 
 ## Buzz Automático (legendas)
+
+Esta seção descreve a interface antiga (`python app.py`); o Buzz ainda não está disponível na interface PySide6.
 
 O app pode automatizar legendagem com Buzz sem precisar operar a interface manualmente.
 Para isso, selecione o modo **Buzz (Legendas de Vídeo)** na etapa 1.
@@ -160,6 +182,8 @@ No Unity com Addressables (`StreamingAssets/aa`), o app pode detectar bundles de
 - Se nenhuma table for selecionada, o export/import Unity usa apenas arquivos textuais comuns.
 
 ## Preparação Ren'Py (V1.2)
+
+Esta seção descreve também recursos da interface antiga, alguns ainda não migrados para PySide6.
 
 Na etapa 2, quando a engine selecionada é Ren'Py, existe um painel extra de preparação:
 

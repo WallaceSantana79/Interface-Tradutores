@@ -61,22 +61,27 @@ def engine_workspace_dir(engine: str, workspace_root: str | Path) -> Path:
     return Path(workspace_root) / normalized
 
 
-def _validate_project_directory(engine: str, project_dir: Path) -> JobResult:
+def _validate_project_directory(engine: str, project_dir: Path, renpy_language: str = "portuguese") -> JobResult:
     if not project_dir.exists() or not project_dir.is_dir():
         return JobResult(False, f"Pasta de projeto inválida: {project_dir}")
 
     if engine == ENGINE_RENPY:
-        tl_portuguese = resolve_renpy_portuguese_dir(project_dir)
+        try:
+            tl_portuguese = resolve_renpy_portuguese_dir(project_dir, renpy_language)
+        except ValueError as exc:
+            return JobResult(False, str(exc))
         if tl_portuguese is None:
             return JobResult(
                 False,
-                "Pasta Ren'Py inválida: não encontrei game/tl/portuguese.",
+                f"Não encontrei a pasta de tradução Ren'Py '{renpy_language}' em game/tl/. "
+                "No launcher Ren'Py, selecione o projeto e use Generate Translations com esse nome. "
+                "Se usou outro nome, informe-o em Configurações.",
             )
         has_files = any(p.is_file() for p in tl_portuguese.rglob("*.rpy"))
         if not has_files:
             return JobResult(
                 False,
-                "Pasta Ren'Py inválida: game/tl/portuguese não possui arquivos .rpy.",
+                f"A pasta de tradução '{renpy_language}' não contém arquivos .rpy. Gere as traduções no launcher Ren'Py.",
             )
     elif engine == ENGINE_RPGM:
         data_dir = resolve_rpgm_data_dir(project_dir)
@@ -108,17 +113,18 @@ def exportar(
     workspace_dir: str | Path,
     *,
     use_translation_memory: bool = True,
+    renpy_language: str = "portuguese",
 ) -> JobResult:
     normalized = normalize_engine(engine)
     project = Path(project_dir)
     workspace = engine_workspace_dir(normalized, workspace_dir)
 
-    valid = _validate_project_directory(normalized, project)
+    valid = _validate_project_directory(normalized, project, renpy_language)
     if not valid.success:
         return valid
 
     if normalized == ENGINE_RENPY:
-        return exportar_renpy(project, workspace, use_translation_memory=use_translation_memory)
+        return exportar_renpy(project, workspace, use_translation_memory=use_translation_memory, language=renpy_language)
     if normalized == ENGINE_RPGM:
         return exportar_rpgm(project, workspace)
     if normalized == ENGINE_UNITY:
@@ -131,13 +137,15 @@ def pre_validar_importacao(
     project_dir: str | Path,
     workspace_dir: str | Path,
     translated_txt_path: str | Path,
+    *,
+    renpy_language: str = "portuguese",
 ) -> JobResult:
     normalized = normalize_engine(engine)
     project = Path(project_dir)
     translated = Path(translated_txt_path)
     workspace = engine_workspace_dir(normalized, workspace_dir)
 
-    valid_project = _validate_project_directory(normalized, project)
+    valid_project = _validate_project_directory(normalized, project, renpy_language)
     if not valid_project.success:
         return valid_project
 
@@ -236,11 +244,13 @@ def importar(
     workspace_dir: str | Path,
     translated_txt_path: str | Path,
     criar_backup: bool,
+    *,
+    renpy_language: str = "portuguese",
 ) -> JobResult:
     normalized = normalize_engine(engine)
     workspace = engine_workspace_dir(normalized, workspace_dir)
 
-    pre = pre_validar_importacao(normalized, project_dir, workspace_dir, translated_txt_path)
+    pre = pre_validar_importacao(normalized, project_dir, workspace_dir, translated_txt_path, renpy_language=renpy_language)
     if not pre.success:
         return pre
 

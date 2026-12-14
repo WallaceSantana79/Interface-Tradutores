@@ -4,6 +4,8 @@ import json
 import os
 import re
 import hashlib
+import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import TextIO
@@ -17,6 +19,17 @@ MAP_FILENAME = "renpy_mapa_arquivos.json"
 IMPORT_LOG_FILENAME = "renpy_import_log.txt"
 EXPORT_PLAN_FILENAME = "renpy_export_plan.json"
 MEMORY_ENV_VAR = "INTERFACE_TRADUTORES_MEMORY_DIR"
+
+
+@dataclass(frozen=True)
+class RenpyTranslationMemoryInfo:
+    path: Path
+    game_key: str
+    entries_count: int
+    created_at: str
+    updated_at: str
+    size_bytes: int
+    is_valid: bool
 
 _TECHNICAL_FILE_EXT_RE = re.compile(
     r"\.(png|jpe?g|gif|webp|svg|bmp|ico|mp3|ogg|wav|m4a|webm|mp4|avi|mov|"
@@ -57,9 +70,96 @@ def _translation_memory_root() -> Path:
     return base / "InterfaceTradutores" / "translation_memory" / "renpy"
 
 
+def translation_memory_root() -> Path:
+    """Return the folder used by the Ren'Py translation-memory manager."""
+    return _translation_memory_root()
+
+
+def list_translation_memories() -> list[RenpyTranslationMemoryInfo]:
+    """List saved Ren'Py memories without failing when one JSON file is damaged."""
+    root = _translation_memory_root()
+    if not root.exists() or not root.is_dir():
+        return []
+
+    memories: list[RenpyTranslationMemoryInfo] = []
+    for path in sorted(root.glob("*.json"), key=lambda item: item.name.lower()):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("Formato inválido")
+            entries = data.get("entries")
+            if not isinstance(entries, dict):
+                raise ValueError("Entradas inválidas")
+            game_key = str(data.get("game_key") or path.stem)
+            created_at = str(data.get("created_at") or "")
+            updated_at = str(data.get("updated_at") or "")
+            entry_created_at = sorted(
+                str(entry.get("created_at"))
+                for entry in entries.values()
+                if isinstance(entry, dict) and isinstance(entry.get("created_at"), str)
+            )
+            entry_updated_at = sorted(
+                str(entry.get("updated_at"))
+                for entry in entries.values()
+                if isinstance(entry, dict) and isinstance(entry.get("updated_at"), str)
+            )
+            if not created_at and entry_created_at:
+                created_at = entry_created_at[0]
+            if not updated_at and entry_updated_at:
+                updated_at = entry_updated_at[-1]
+            is_valid = True
+        except (OSError, ValueError, json.JSONDecodeError):
+            game_key = path.stem
+            entries = {}
+            created_at = ""
+            updated_at = ""
+            is_valid = False
+
+        try:
+            size_bytes = path.stat().st_size
+        except OSError:
+            size_bytes = 0
+        memories.append(
+            RenpyTranslationMemoryInfo(
+                path=path,
+                game_key=game_key,
+                entries_count=len(entries),
+                created_at=created_at,
+                updated_at=updated_at,
+                size_bytes=size_bytes,
+                is_valid=is_valid,
+            )
+        )
+    return memories
+
+
+def _managed_memory_path(memory_path: str | Path) -> Path:
+    root = _translation_memory_root().resolve()
+    candidate = Path(memory_path).resolve()
+    if candidate.parent != root or candidate.suffix.lower() != ".json":
+        raise ValueError("A memória selecionada não pertence à pasta oficial Ren'Py.")
+    if not candidate.exists() or not candidate.is_file():
+        raise FileNotFoundError(f"Memória Ren'Py não encontrada: {candidate}")
+    return candidate
+
+
+def backup_translation_memory(memory_path: str | Path, destination_path: str | Path) -> Path:
+    source = _managed_memory_path(memory_path)
+    destination = Path(destination_path)
+    if destination.suffix.lower() != ".json":
+        destination = destination.with_suffix(".json")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, destination)
+    return destination
+
+
+def delete_translation_memory(memory_path: str | Path) -> None:
+    _managed_memory_path(memory_path).unlink()
+
+
 def _renpy_identity_root(project_dir: str | Path) -> Path:
     project = Path(project_dir).resolve()
-    if project.name.lower() == "portuguese" and project.parent.name.lower() == "tl":
+    if project.parent.name.lower() == "tl":
         maybe_game = project.parent.parent
         if maybe_game.name.lower() == "game":
             return maybe_game.parent
@@ -158,15 +258,17 @@ def _load_export_plan(workspace: Path) -> dict | None:
     return data
 
 
-def resolve_renpy_portuguese_dir(project_dir: str | Path) -> Path | None:
+def resolve_renpy_portuguese_dir(project_dir: str | Path, language: str = "portuguese") -> Path | None:
+    if not language or language in {".", ".."} or any(c in language for c in '/\\:'):
+        raise ValueError("Informe somente o nome da pasta de tradução, sem barras ou caminho.")
     project = Path(project_dir)
     candidates = [
-        project / "game" / "tl" / "portuguese",
-        project / "tl" / "portuguese",
-        project / "portuguese" if project.name.lower() == "tl" else None,
+        project / "game" / "tl" / language,
+        project / "tl" / language,
+        project / language if project.name.lower() == "tl" else None,
     ]
 
-    if project.name.lower() == "portuguese" and project.parent.name.lower() == "tl":
+    if project.name.casefold() == language.casefold() and project.parent.name.lower() == "tl":
         candidates.append(project)
 
     for candidate in candidates:
@@ -176,10 +278,10 @@ def resolve_renpy_portuguese_dir(project_dir: str | Path) -> Path | None:
     return None
 
 
-def _collect_renpy_files(project: Path) -> list[Path]:
+def _collect_renpy_files(project: Path, language: str = "portuguese") -> list[Path]:
     # O fluxo Ren'Py deve trabalhar somente em game/tl/portuguese (ou equivalente se o
     # usuário selecionar game/ ou tl/ diretamente), sem alterar game/*.rpy nem renpy/common.
-    tl_portuguese_dir = resolve_renpy_portuguese_dir(project)
+    tl_portuguese_dir = resolve_renpy_portuguese_dir(project, language)
     if not tl_portuguese_dir:
         return []
 
@@ -526,11 +628,12 @@ def exportar_renpy(
     workspace_dir: str | Path,
     *,
     use_translation_memory: bool = True,
+    language: str = "portuguese",
 ) -> JobResult:
     project = Path(project_dir)
     workspace = ensure_directory(workspace_dir)
 
-    arquivos_rpy = _collect_renpy_files(project)
+    arquivos_rpy = _collect_renpy_files(project, language)
 
     if not arquivos_rpy:
         return JobResult(
@@ -776,6 +879,7 @@ def _update_translation_memory_from_import(
             }
 
     memory["game_key"] = _memory_game_key(project)
+    memory["created_at"] = str(memory.get("created_at") or now)
     memory["updated_at"] = now
     return _save_translation_memory(project, memory)
 

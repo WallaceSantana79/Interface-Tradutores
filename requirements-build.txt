@@ -1,3 +1,4 @@
 pyinstaller>=6.0
 tkinterdnd2>=0.4.3
 UnityPy>=1.23.0
+PySide6>=6.8

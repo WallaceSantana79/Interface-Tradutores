@@ -47,7 +47,7 @@ if tools_dir.is_dir():
 
 
 a = Analysis(
-    [str(project_root / "app.py")],
+    [str(project_root / "qt_preview.py")],
     pathex=[],
     binaries=binaries,
     datas=datas,

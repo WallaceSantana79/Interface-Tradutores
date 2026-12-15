@@ -2,21 +2,23 @@
 
 Aplicação desktop em Python para simplificar o fluxo de exportação/importação de textos de jogos Ren'Py, RPGM e Unity.
 
-## Interface PySide6
+## Interface Atual
 
-O aplicativo Tkinter continua disponível como referência durante a validação. A interface PySide6 inclui os fluxos básicos das três engines, seleção de tabelas Unity e o fluxo automático com Ollama. RPG Maker e Unity ainda precisam ser validados com jogos reais antes de considerar concluída a substituição. O Buzz permanece somente na interface antiga.
+A interface PySide6 é a interface usada pelos builds descritos abaixo. Ela inclui os fluxos de Ren'Py, RPG Maker e Unity, além da tradução automática com Ollama ou Google não oficial. RPG Maker e Unity precisam de mais validação com jogos reais; o fluxo Ren'Py é o foco atual.
+
+O código da interface Tkinter anterior continua disponível em `app.py`. O fluxo Buzz permanece apenas nessa interface antiga e depende de Flatpak no Linux.
 
 ```bash
 python qt_preview.py
 ```
 
-Para gerar o executável isolado do preview no Windows:
+Para gerar o executável com o nome histórico `Preview` no Windows:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\build_windows_qt_preview.ps1 -Clean
 ```
 
-O resultado fica em `dist-preview\InterfaceTradutoresPreview\InterfaceTradutoresPreview.exe` e não substitui o executável estável.
+O resultado fica em `dist-preview\InterfaceTradutoresPreview\InterfaceTradutoresPreview.exe`. Esse build usa a mesma interface PySide6 do build principal, mas é gerado em outra pasta e não atualiza automaticamente `dist\InterfaceTradutores`. Seu arquivo de dependências mínimo não instala UnityPy; para incluir suporte a bundles Unity, instale UnityPy no ambiente antes de gerar o executável.
 
 ## Como executar
 
@@ -25,27 +27,28 @@ pip install -r requirements-build.txt
 python qt_preview.py
 ```
 
-Para executar a interface antiga durante a transição, use `python app.py`.
+Para executar a interface antiga, use `python app.py`.
 
 ## Dependências opcionais / runtime (modo Python)
 
-Para habilitar drag-and-drop e leitura de bundles Unity:
+O arrastar e soltar da interface PySide6 usa o próprio Qt. Para leitura de tabelas de idioma em bundles Unity no modo Python, instale também:
 
 ```bash
-pip install tkinterdnd2 UnityPy
+pip install UnityPy
 ```
 
-Sem essa dependência, o app continua funcionando normalmente pelo botão de seleção.
+Sem UnityPy, a leitura de bundles não fica disponível. A dependência `tkinterdnd2` é opcional para arrastar e soltar na interface Tkinter antiga.
 
 Para habilitar tradução local automática, instale e execute o Ollama no host.
 O app usa o endpoint local padrão: `http://127.0.0.1:11434`.
 
 ## Onde os arquivos de trabalho ficam
 
-- PySide6 em Python ou `.exe`: `%LOCALAPPDATA%\InterfaceTradutores\workspace` no Windows
-- Interface antiga em Python (desenvolvimento): `workspace/` na pasta do projeto
-- Execução em `.exe` (empacotado): `%LOCALAPPDATA%\InterfaceTradutores\workspace`
-- Execução empacotada no Linux: `${XDG_DATA_HOME:-~/.local/share}/InterfaceTradutores/workspace`
+- PySide6 no Windows, em Python ou `.exe`: `%LOCALAPPDATA%\InterfaceTradutores\workspace`.
+- PySide6 no Linux: `${XDG_DATA_HOME:-~/.local/share}/InterfaceTradutores/workspace`.
+- PySide6 no macOS: `~/Library/Application Support/InterfaceTradutores/workspace`.
+- A interface Tkinter antiga usa `workspace/` na pasta do projeto quando executada em Python; empacotada, usa o diretório de dados do usuário.
+- Na interface atual, as preferências são armazenadas pelo `QSettings`, no local apropriado ao sistema operacional. O `settings.json` da seção Buzz pertence à interface antiga.
 
 ## Build de EXE (Windows / onedir)
 
@@ -87,14 +90,14 @@ Para executar o app distribuído no Linux, rode o binário `InterfaceTradutores`
 
 1. Em **Projeto**, escolher a engine (`Ren'Py`, `RPGM` ou `Unity`) e selecionar ou arrastar a pasta do jogo.
 2. No Ren'Py, preparar o jogo e gerar os arquivos de tradução pelo launcher, quando necessário.
-3. Em **Exportar**, gerar o TXT e traduzi-lo externamente ou com Ollama.
-4. Em **Importar**, selecionar o TXT traduzido, revisar as opções e importar.
+3. Em **Exportar**, gerar o TXT. Se desejar, dividi-lo em partes para tradução externa.
+4. Em **Tradução automática**, traduzir o TXT exportado com o serviço escolhido; alternativamente, traduzi-lo fora do app.
+5. Em **Importar**, selecionar o TXT traduzido, revisar os avisos e as opções, e importar.
 
 Na Visão geral, a biblioteca permite adicionar pastas de jogos, alternar entre grade e lista e atualizar a busca. O duplo clique tenta abrir o jogo.
 
 Na tela **Tradução automática** existe a opção **Exportar + traduzir + importar automaticamente**.
-Ela traduz o TXT exportado localmente via Ollama, salva uma cópia traduzida no workspace e então roda a importação normal.
-Se a tradução local falhar (serviço offline, timeout, cancelamento), o app mantém o TXT exportado pronto para o fluxo manual.
+Ela exporta, traduz com o serviço selecionado e segue para a importação normal. O Google não oficial pede confirmação antes de enviar textos pela internet; o Ollama processa localmente. Se uma etapa falhar ou for cancelada, o TXT exportado permanece disponível para o fluxo manual.
 
 Na tela **Tradução automática**, a seleção de tradutor oferece Ollama ou **Google não oficial (experimental)**, somente para TXT Ren'Py. Ele envia falas pela internet a um serviço não oficial, sem chave de API; funcionamento, limites e privacidade não são garantidos. Antes de enviar, o aplicativo pede confirmação. O serviço pode bloquear requisições ou parar de funcionar sem aviso; não há tentativa de contornar bloqueios. O Ollama e a tradução manual continuam disponíveis.
 
@@ -110,7 +113,7 @@ Por padrão, a opção **Reaproveitar traduções anteriores (Ren'Py)** fica ati
 - Após uma importação bem-sucedida, o app salva as traduções em `%LOCALAPPDATA%\InterfaceTradutores\translation_memory\renpy`.
 - Em versões novas do mesmo jogo, falas com o texto original idêntico são reaproveitadas automaticamente; o TXT contém somente falas novas ou alteradas.
 - A importação combina as traduções reaproveitadas com as novas e atualiza a memória ao finalizar.
-- Se não houver fala nova, o fluxo automático pula a tradução local e importa diretamente a partir da memória.
+- Se não houver fala nova, o fluxo automático pula a tradução e importa diretamente a partir da memória.
 - O arquivo interno `renpy_export_plan.json`, no workspace Ren'Py, mantém a sequência completa necessária para a importação. Não edite ou remova esse arquivo entre exportar e importar.
 - A tela **Memórias Ren'Py** lista as memórias salvas com quantidade de falas, datas e tamanho. Ela permite abrir o JSON, abrir a pasta, salvar uma cópia ou excluir uma memória específica. A exclusão não altera os arquivos do jogo.
 
@@ -173,14 +176,14 @@ As preferências ficam salvas no mesmo arquivo de configurações do app.
   - verifique `flatpak --version`;
   - instale o Buzz: `flatpak install flathub io.github.chidiwilliams.Buzz`.
 
-## Suporte Unity (V1 offline)
+## Suporte Unity (Experimental)
 
 No Unity, o app trabalha em modo offline (sem API/runtime):
 
 - A entrada esperada é a raiz do jogo.
 - O app resolve automaticamente a pasta `*_Data`.
 - Exporta/importa apenas arquivos textuais suportados: `.json`, `.csv`, `.tsv`, `.txt`, `.xml`, `.yml`, `.yaml`.
-- Ignora arquivos binários e técnicos (ex.: `.assets`, `.bundle`, `.dll`, `.exe`, `.meta`, `.manifest`).
+- No modo textual, ignora arquivos binários e técnicos (ex.: `.assets`, `.bundle`, `.dll`, `.exe`, `.meta`, `.manifest`).
 
 Artefatos no workspace da engine Unity:
 
@@ -191,39 +194,39 @@ Artefatos no workspace da engine Unity:
 
 Limitações desta fase:
 
-- Não altera conteúdos binários Unity (`.assets`, bundles, IL2CPP dump etc.).
+- O modo textual não altera arquivos binários Unity. A opção experimental de tabela de idioma descrita abaixo pode modificar um bundle selecionado.
 - Overlay Unity ficou fora do escopo neste V1.
 
 ## Unity V1.1 (tables de idioma)
 
 No Unity com Addressables (`StreamingAssets/aa`), o app pode detectar bundles de table de idioma.
 
-- Na etapa 2 (Unity), use **Detectar tables de idioma**.
-- Se houver múltiplas tables, selecione a desejada e clique em **Usar seleção para export/import**.
-- A seleção vale para o projeto atual (sessão/configuração).
+- Na tela **Projeto**, selecione Unity e use **Detectar tabelas de idioma Unity**.
+- Se houver múltiplas tabelas, selecione a desejada na lista antes de exportar.
+- A seleção vale para o projeto atual durante a sessão.
 - Se nenhuma table for selecionada, o export/import Unity usa apenas arquivos textuais comuns.
+- A leitura e a gravação dos bundles dependem de UnityPy. Faça backup e teste em uma cópia do jogo: esse fluxo ainda precisa de validação com jogos reais.
 
-## Preparação Ren'Py (V1.2)
+## Preparação Ren'Py
 
-Esta seção descreve também recursos da interface antiga, alguns ainda não migrados para PySide6.
-
-Na etapa 2, quando a engine selecionada é Ren'Py, existe um painel extra de preparação:
+Na tela **Projeto**, com Ren'Py selecionado, estão disponíveis as ferramentas de preparação:
 
 - `Detectar versão`: tenta encontrar a versão lendo `renpy/version.py`, `renpy/__init__.py` e `log.txt`.
-- `Executar UnRen`: ao selecionar a pasta do UnRen, o app executa `UnRen-forall.bat` diretamente nessa pasta e passa a pasta do jogo como argumento. No Linux, scripts `.bat` usam Wine quando disponível. Caso seja selecionado apenas um script avulso, o app usa uma cópia temporária na raiz do jogo por compatibilidade.
-- `Reverificar launchers`: procura versões em uma pasta configurada no padrão `renpy-<versão>-sdk`, com `renpy.exe` (Windows) ou `renpy.sh` (Linux) na raiz.
+- `Abrir jogo para preparação`: inicia o jogo para tentar detectar a versão do Ren'Py e solicita o encerramento após a detecção. Se a versão não for detectada em 60 segundos, o jogo continua aberto e deve ser fechado manualmente.
+- `Executar UnRen`: usa a pasta configurada do UnRen, executando o script a partir da própria pasta e passando o projeto como argumento.
+- Os SDKs são procurados na pasta configurada, no padrão `renpy-<versão>-sdk`, com `renpy.exe` (Windows) ou `renpy.sh` (Linux) na raiz.
 - `Abrir launcher`: abre o launcher compatível com a versão detectada (mesmo `major.minor`, patch mais próximo).
-- `Selecionar launcher manual`: fallback quando não há compatível automático.
+- `Launcher manual`: permite escolher um launcher quando não há compatível automático.
 
-Após importar no Ren'Py, o app tenta copiar `force_language.rpy` para `...\game\force_language.rpy`.
+Na tela Importar, a opção **Aplicar force_language.rpy após importar** é opcional e desativada por padrão. Quando marcada, o app usa o arquivo configurado e pede confirmação antes de substituir um arquivo existente.
 
 Na exportação Ren'Py, arquivos de tradução como `common.rpy`, `options.rpy` e `screens.rpy` também são processados. Tags e placeholders técnicos, por exemplo `{#weekday}`, são protegidos e restaurados na importação para preservar o funcionamento do jogo.
 
 Observação de segurança:
 
-- Se você selecionar a raiz do jogo (com `game/` e `renpy/`), o export/import processa apenas `game/tl/portuguese` e não altera `game/*.rpy` nem `renpy/common`.
+- Se você selecionar a raiz do jogo (com `game/` e `renpy/`), o export/import processa apenas `game/tl/<idioma>` e não altera `game/*.rpy` nem `renpy/common`. O nome do idioma é configurável; `portuguese` é o padrão.
 
-As configurações persistentes ficam em:
+Na interface Tkinter antiga, as configurações persistentes ficam em:
 
 - `%LOCALAPPDATA%\InterfaceTradutores\settings.json`
 - Linux: `${XDG_DATA_HOME:-~/.local/share}/InterfaceTradutores/settings.json`

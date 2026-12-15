@@ -5,6 +5,9 @@ import os
 import re
 import hashlib
 import shutil
+import tempfile
+import io
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime, timezone
@@ -184,6 +187,41 @@ def _memory_game_key(project_dir: str | Path) -> str:
 
 def _memory_path_for_project(project_dir: str | Path) -> Path:
     return _translation_memory_root() / f"{_memory_game_key(project_dir)}.json"
+
+
+def _project_identity(project_dir: str | Path) -> dict:
+    root = _renpy_identity_root(project_dir)
+    try:
+        executables = sorted({
+            _slugify_game_name(path.stem)
+            for path in root.iterdir()
+            if path.is_file() and path.suffix.lower() == ".exe"
+            and not any(token in path.stem.lower() for token in ("renpy", "unins", "crashpad", "updater", "setup"))
+        })
+    except OSError:
+        executables = []
+    return {"project_path": str(root), "executables": executables}
+
+
+def translation_memory_identity_conflict(project_dir: str | Path) -> str | None:
+    memory = _load_translation_memory(project_dir)
+    identity = memory.get("project_identity")
+    if not isinstance(identity, dict):
+        return None
+    previous = identity.get("executables")
+    current = _project_identity(project_dir)
+    if not isinstance(previous, list) or not previous or not current["executables"]:
+        return None
+    if set(previous).isdisjoint(current["executables"]):
+        return (
+            f"A memória '{_memory_game_key(project_dir)}' pode pertencer a outro jogo.\n"
+            f"Projeto registrado: {identity.get('project_path', '(desconhecido)')}\n"
+            f"Executáveis registrados: {', '.join(map(str, previous))}\n"
+            f"Projeto atual: {current['project_path']}\n"
+            f"Executáveis atuais: {', '.join(current['executables'])}\n"
+            "Confirme se são versões do mesmo jogo antes de reutilizar ou atualizar a memória."
+        )
+    return None
 
 
 def _source_hash(source_text: str) -> str:
@@ -447,7 +485,7 @@ def corrigir_aspas(text: str) -> str:
     return text
 
 
-def reintegrar(path: Path, traducoes: list[str], ph_map: list[list[str]], log: TextIO) -> None:
+def reintegrar(path: Path, traducoes: list[str], ph_map: list[list[str]], log: TextIO, *, output_path: Path | None = None) -> None:
     name = path.name
     with path.open("r", encoding="utf-8-sig") as f:
         lines = f.readlines()
@@ -619,7 +657,7 @@ def reintegrar(path: Path, traducoes: list[str], ph_map: list[list[str]], log: T
     while new_lines and new_lines[-1].strip() == "":
         new_lines.pop()
 
-    with path.open("w", encoding="utf-8-sig") as f:
+    with (output_path or path).open("w", encoding="utf-8-sig") as f:
         f.writelines(new_lines)
 
 
@@ -629,8 +667,12 @@ def exportar_renpy(
     *,
     use_translation_memory: bool = True,
     language: str = "portuguese",
+    allow_identity_conflict: bool = False,
 ) -> JobResult:
     project = Path(project_dir)
+    conflict = translation_memory_identity_conflict(project) if use_translation_memory else None
+    if conflict and not allow_identity_conflict:
+        return JobResult(success=False, message=conflict)
     workspace = ensure_directory(workspace_dir)
 
     arquivos_rpy = _collect_renpy_files(project, language)
@@ -758,6 +800,15 @@ def exportar_renpy(
         message=f"Exportação Ren'Py concluída ({len(export_entries)} arquivos).",
         warnings=warnings,
         generated_files=generated_files,
+        report={
+            "total": total_texts,
+            "reused": reused_count,
+            "new": new_count,
+            "files": [
+                {"path": entry["relpath"], "new": sum(item["status"] == "new" for item in entry["items"])}
+                for entry in plan_files
+            ],
+        },
     )
 
 
@@ -879,6 +930,8 @@ def _update_translation_memory_from_import(
             }
 
     memory["game_key"] = _memory_game_key(project)
+    if not isinstance(memory.get("project_identity"), dict):
+        memory["project_identity"] = _project_identity(project)
     memory["created_at"] = str(memory.get("created_at") or now)
     memory["updated_at"] = now
     return _save_translation_memory(project, memory)
@@ -922,45 +975,86 @@ def importar_renpy(
     with map_path.open("r", encoding="utf-8") as f_map:
         mapa_arquivos: dict[str, str] = json.load(f_map)
 
-    warnings: list[str] = list(plan_warnings)
+    if plan_warnings:
+        return JobResult(success=False, message="Importação cancelada: o TXT não corresponde ao plano de exportação.\n" + "\n".join(plan_warnings))
+
+    warnings: list[str] = []
 
     targets: list[Path] = []
     key_to_target: dict[str, Path] = {}
     for chave, relpath in mapa_arquivos.items():
         full = (project / relpath).resolve()
+        if not full.is_relative_to(project.resolve()):
+            return JobResult(success=False, message=f"Importação cancelada: caminho fora do projeto: {relpath}")
         if full.exists() and full.is_file():
             targets.append(full)
             key_to_target[chave] = full
         else:
-            warnings.append(f"Arquivo mapeado não encontrado no projeto: {relpath}")
+            return JobResult(success=False, message=f"Importação cancelada: arquivo mapeado não encontrado: {relpath}")
 
     backup_dir: Path | None = None
-    if criar_backup and targets:
-        backup_dir = create_backup_snapshot("renpy", project, workspace, targets)
-
-    with log_path.open("w", encoding="utf-8") as log:
-        for chave, full in key_to_target.items():
-            if chave not in t_map:
-                aviso = f"{full} não foi processado (sem traduções para a chave {chave})."
-                warnings.append(aviso)
-                log.write(f"[AVISO] {aviso}\n")
-                continue
-
-            if chave not in p_map:
-                aviso = f"{full} não encontrou mapa de placeholders."
-                warnings.append(aviso)
-                log.write(f"[ERRO GRAVE] {aviso}\n")
-                p_tags: list[list[str]] = []
-            else:
-                p_tags = p_map[chave]
-                if len(t_map[chave]) != len(p_tags):
-                    alerta = (
-                        f"{full}: {len(t_map[chave])} traduções vs {len(p_tags)} placeholders."
-                    )
-                    warnings.append(alerta)
-                    log.write(f"[ALERTA DE DESVIO] {alerta}\n")
-
-            reintegrar(full, t_map[chave], p_tags, log)
+    staged: list[tuple[Path, Path, bytes]] = []
+    file_reports: list[dict] = []
+    committed: list[str] = []
+    plan_by_key = {entry.get("key"): entry for entry in plan.get("files", []) if isinstance(entry, dict)} if plan else {}
+    try:
+        with log_path.open("w", encoding="utf-8") as log:
+            for chave, full in key_to_target.items():
+                if chave not in t_map or chave not in p_map:
+                    raise ValueError(f"Faltam traduções ou placeholders para {mapa_arquivos[chave]} ({chave}).")
+                # The legacy placeholder format has an extra empty separator at the end of each block.
+                if plan is None and len(p_map[chave]) == len(t_map[chave]) + 1 and not p_map[chave][-1]:
+                    p_map[chave].pop()
+                if len(t_map[chave]) != len(p_map[chave]):
+                    raise ValueError(f"{mapa_arquivos[chave]}: quantidade de traduções e placeholders não corresponde.")
+                items = plan_by_key.get(chave, {}).get("items", [])
+                if plan is not None:
+                    sources, placeholders = extrair_textos(full)
+                    if sources != [item.get("source", "") for item in items] or placeholders != p_map[chave]:
+                        raise ValueError(f"{mapa_arquivos[chave]} mudou desde a exportação. Exporte novamente.")
+                    for index, (source, translation) in enumerate(zip(sources, t_map[chave])):
+                        pattern = r"\[PLACEHOLDER_\d+\]"
+                        if Counter(re.findall(pattern, source)) != Counter(re.findall(pattern, translation)):
+                            raise ValueError(f"Placeholders alterados em {mapa_arquivos[chave]}, item {index + 1}.")
+                original_hash = hashlib.sha256(full.read_bytes()).digest()
+                with tempfile.NamedTemporaryFile(prefix=".tradutores_", suffix=".tmp", dir=full.parent, delete=False) as temp:
+                    temporary = Path(temp.name)
+                staged.append((full, temporary, original_hash))
+                file_log = io.StringIO()
+                reintegrar(full, t_map[chave], p_map[chave], file_log, output_path=temporary)
+                output = file_log.getvalue()
+                log.write(output)
+                if "[FALHA DE TAG]" in output:
+                    raise ValueError(f"Placeholder inválido em {mapa_arquivos[chave]}; consulte o log.")
+                temporary.read_text(encoding="utf-8-sig")
+                shutil.copymode(full, temporary)
+                applied_indices: set[int] = set()
+                for match in re.finditer(r"\[OK\].*?idx (\d+)(?:\.\.(\d+))?", output):
+                    applied_indices.update(range(int(match.group(1)), int(match.group(2) or match.group(1)) + 1))
+                if plan is not None:
+                    expected = {index for index, item in enumerate(items) if item.get("status") != "skip"}
+                    if expected != applied_indices:
+                        raise ValueError(f"Nem todas as falas de {mapa_arquivos[chave]} puderam ser aplicadas; consulte o log.")
+                reused = sum(1 for index in applied_indices if index < len(items) and items[index].get("status") == "memory")
+                file_reports.append({"path": mapa_arquivos[chave], "applied": len(applied_indices), "reused": reused if plan is not None else None, "warnings": []})
+            if criar_backup and targets:
+                backup_dir = create_backup_snapshot("renpy", project, workspace, targets)
+            for full, _temporary, original_hash in staged:
+                if hashlib.sha256(full.read_bytes()).digest() != original_hash:
+                    raise ValueError(f"{full} foi alterado durante a importação. Exporte novamente.")
+            for full, temporary, _original_hash in staged:
+                os.replace(temporary, full)
+                committed.append(str(full))
+    except (OSError, ValueError, UnicodeError) as exc:
+        partial = f" Arquivos já substituídos: {', '.join(committed)}." if committed else " Nenhum arquivo do jogo foi substituído."
+        backup_note = f" Backup: {backup_dir}." if backup_dir else " Nenhum backup disponível."
+        return JobResult(success=False, message=f"Importação cancelada: {exc}.{partial}{backup_note}", log_file=str(log_path))
+    finally:
+        for _full, temporary, _original_hash in staged:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     memory_path: Path | None = None
     if plan is not None:
@@ -975,10 +1069,17 @@ def importar_renpy(
     if memory_path:
         message += f" Memória atualizada em: {memory_path}"
 
+    report_path = workspace / "renpy_import_report.json"
+    report = {"files": file_reports, "backup": str(backup_dir) if backup_dir else None, "warnings": warnings}
+    try:
+        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as exc:
+        warnings.append(f"Não foi possível salvar o relatório: {exc}")
     return JobResult(
         success=True,
         message=message,
         warnings=warnings,
-        generated_files=[str(log_path)],
+        generated_files=[str(log_path), str(report_path)] if report_path.exists() else [str(log_path)],
         log_file=str(log_path),
+        report=report,
     )

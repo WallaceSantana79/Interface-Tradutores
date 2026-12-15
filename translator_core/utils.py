@@ -21,8 +21,17 @@ def create_backup_snapshot(
     workspace = ensure_directory(workspace_dir).resolve()
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup_root = workspace / "backups" / f"{engine}_{stamp}"
-    backup_root.mkdir(parents=True, exist_ok=True)
+    backup_parent = workspace / "backups"
+    backup_parent.mkdir(parents=True, exist_ok=True)
+    backup_root = backup_parent / f"{engine}_{stamp}"
+    suffix = 0
+    while True:
+        try:
+            backup_root.mkdir()
+            break
+        except FileExistsError:
+            suffix += 1
+            backup_root = backup_parent / f"{engine}_{stamp}_{suffix}"
 
     for src in files_to_backup:
         rel = src.resolve().relative_to(project)

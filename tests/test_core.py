@@ -18,6 +18,31 @@ from translator_core.renpy_core import (
 
 
 class CoreWorkflowTests(unittest.TestCase):
+    def test_renpy_memory_identity_detects_conflicting_executable(self) -> None:
+        first = self.root / "Shared Game v0.4 pc"
+        first_tl = first / "game" / "tl" / "portuguese"
+        first_tl.mkdir(parents=True)
+        (first / "Original.exe").touch()
+        (first_tl / "script.rpy").write_text('# e "Hello"\ne "Hello"\n', encoding="utf-8")
+        self.assertTrue(exportar("renpy", first, self.workspace).success)
+        txt = self.workspace / "renpy" / "all_translations.txt"
+        txt.write_text(txt.read_text(encoding="utf-8-sig").replace("Hello", "Ola"), encoding="utf-8-sig")
+        self.assertTrue(importar("renpy", first, self.workspace, txt, criar_backup=False).success)
+
+        second = self.root / "Shared Game v0.5 pc"
+        second_tl = second / "game" / "tl" / "portuguese"
+        second_tl.mkdir(parents=True)
+        (second_tl / "script.rpy").write_text('# e "Hello"\ne "Hello"\n', encoding="utf-8")
+        (second / "Different.exe").touch()
+        result = exportar("renpy", second, self.workspace)
+        self.assertFalse(result.success)
+        self.assertIn("pode pertencer a outro jogo", result.message)
+        self.assertTrue(exportar("renpy", second, self.workspace, allow_identity_conflict=True).success)
+
+        (second / "Different.exe").unlink()
+        (second / "Original.exe").touch()
+        self.assertTrue(exportar("renpy", second, self.workspace).success)
+
     def setUp(self) -> None:
         base = Path.cwd() / ".tmp_tests"
         base.mkdir(parents=True, exist_ok=True)
@@ -64,6 +89,76 @@ class CoreWorkflowTests(unittest.TestCase):
 
         final_text = script_path.read_text(encoding="utf-8-sig")
         self.assertIn('"Oi [player]"', final_text)
+
+    def test_renpy_report_backup_and_validation_before_replacement(self) -> None:
+        project = self.root / "safe_game"
+        tl = project / "game" / "tl" / "portuguese"
+        tl.mkdir(parents=True)
+        first = tl / "a.rpy"
+        second = tl / "b.rpy"
+        original_a = '# e "Hello [player]"\ne "Hello [player]"\n'
+        original_b = '# e "Bye"\ne "Bye"\n'
+        first.write_text(original_a, encoding="utf-8")
+        second.write_text(original_b, encoding="utf-8")
+        exported = exportar("renpy", project, self.workspace)
+        self.assertEqual(exported.report["total"], 2)
+        self.assertEqual(exported.report["new"], 2)
+        txt = self.workspace / "renpy" / "all_translations.txt"
+        content = txt.read_text(encoding="utf-8-sig")
+        txt.write_text(content.replace("[PLACEHOLDER_0]", ""), encoding="utf-8-sig")
+        failed = importar("renpy", project, self.workspace, txt, criar_backup=True)
+        self.assertFalse(failed.success)
+        self.assertEqual(first.read_text(encoding="utf-8"), original_a)
+        self.assertEqual(second.read_text(encoding="utf-8"), original_b)
+        self.assertFalse(list(tl.glob(".tradutores_*.tmp")))
+        txt.write_text(content.replace("Hello", "Ola").replace("Bye", "Tchau"), encoding="utf-8-sig")
+        result = importar("renpy", project, self.workspace, txt, criar_backup=True)
+        self.assertTrue(result.success, result.message)
+        self.assertEqual([entry["applied"] for entry in result.report["files"]], [1, 1])
+        self.assertEqual((Path(result.report["backup"]) / first.relative_to(project)).read_text(encoding="utf-8"), original_a)
+        self.assertTrue((self.workspace / "renpy" / "renpy_import_report.json").is_file())
+
+    def test_renpy_changed_source_cancels_all_files(self) -> None:
+        project = self.root / "changed_game"
+        tl = project / "game" / "tl" / "portuguese"
+        tl.mkdir(parents=True)
+        first = tl / "a.rpy"
+        second = tl / "b.rpy"
+        original = '# e "Hello"\ne "Hello"\n'
+        first.write_text(original, encoding="utf-8")
+        second.write_text(original, encoding="utf-8")
+        self.assertTrue(exportar("renpy", project, self.workspace).success)
+        second.write_text(original.replace("Hello", "Changed"), encoding="utf-8")
+        txt = self.workspace / "renpy" / "all_translations.txt"
+        result = importar("renpy", project, self.workspace, txt, criar_backup=True)
+        self.assertFalse(result.success)
+        self.assertIn("mudou desde a exportação", result.message)
+        self.assertEqual(first.read_text(encoding="utf-8"), original)
+
+    def test_renpy_partial_commit_reports_backup_and_does_not_update_memory(self) -> None:
+        project = self.root / "partial_game"
+        tl = project / "game" / "tl" / "portuguese"
+        tl.mkdir(parents=True)
+        for name in ("a.rpy", "b.rpy"):
+            (tl / name).write_text('# e "Hello"\ne "Hello"\n', encoding="utf-8")
+        self.assertTrue(exportar("renpy", project, self.workspace).success)
+        txt = self.workspace / "renpy" / "all_translations.txt"
+        txt.write_text(txt.read_text(encoding="utf-8-sig").replace("Hello", "Ola"), encoding="utf-8-sig")
+        replace = os.replace
+        calls = 0
+        def fail_second(source, target):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("falha simulada")
+            replace(source, target)
+        with patch("translator_core.renpy_core.os.replace", side_effect=fail_second):
+            result = importar("renpy", project, self.workspace, txt, criar_backup=True)
+        self.assertFalse(result.success)
+        self.assertIn("Arquivos já substituídos", result.message)
+        self.assertIn("Backup:", result.message)
+        self.assertEqual(list_translation_memories(), [])
+        self.assertFalse(list(tl.glob(".tradutores_*.tmp")))
 
     def test_renpy_custom_translation_folder_export_and_import(self) -> None:
         project = self.root / "custom_language_game"

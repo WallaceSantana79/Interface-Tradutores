@@ -110,6 +110,12 @@ Por padrão, a opção **Reaproveitar traduções anteriores (Ren'Py)** fica ati
 
 O reaproveitamento usa correspondência exata do texto original protegido. Uma fala que o desenvolvedor alterou é tratada como nova, mesmo que a alteração seja pequena.
 
+Após exportar, o resumo mostra o total, as falas reaproveitadas, as novas ou alteradas e os arquivos com mais falas pendentes. Não é possível distinguir com segurança falas novas de alteradas, por isso elas aparecem juntas. No fluxo automático é possível interromper antes da tradução ou importação.
+
+Na importação Ren'Py, o backup é ativado por padrão e sua escolha fica salva. O app prepara arquivos temporários e confere o plano, as falas e os placeholders antes de substituir os arquivos; se o projeto mudou após a exportação, exporte novamente. O resumo por arquivo fica em `renpy_import_report.json` no workspace, junto ao log detalhado `renpy_import_log.txt`. A validação não substitui a compilação do Ren'Py. As substituições são individuais: uma falha durante essa etapa pode deixar alterações parciais, e a mensagem informa os arquivos já substituídos e o caminho do backup, quando ativado.
+
+A memória também registra o caminho do projeto e os nomes normalizados dos executáveis encontrados. Se outro projeto gerar a mesma chave de memória, mas tiver executáveis diferentes, o aplicativo pede confirmação antes de reutilizá-la. Memórias antigas continuam funcionando e recebem essas informações após uma importação. A verificação é um alerta: nomes de executáveis podem mudar entre versões ou ser compartilhados por jogos diferentes.
+
 Na tela Exportar há opções para dividir/juntar TXT grande:
 - **Dividir TXT gerado**: cria `parte_00.txt`, `parte_01.txt`, ... em `Downloads`.
 - Na divisão, o app também grava `parte_manifest.json` para validar segurança da junção.

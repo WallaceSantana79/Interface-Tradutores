@@ -45,6 +45,7 @@ from translator_core.renpy_core import (
     list_translation_memories,
     translation_memory_root,
     _memory_game_key,
+    translation_memory_identity_conflict,
 )
 from translator_core.orchestrator import exportar, importar, pre_validar_importacao, engine_workspace_dir, translation_filename_for_engine
 from translator_core.text_parts import split_text_file, merge_parts_into_target, MANIFEST_FILENAME
@@ -133,14 +134,15 @@ class LibraryScanWorker(QObject):
 class ExportWorker(QObject):
     finished = Signal(object)
 
-    def __init__(self, engine: str, project: str, reuse: bool, language: str = "portuguese") -> None:
+    def __init__(self, engine: str, project: str, reuse: bool, language: str = "portuguese", allow_identity_conflict: bool = False) -> None:
         super().__init__()
         self.engine, self.project, self.reuse = engine, project, reuse
         self.language = language
+        self.allow_identity_conflict = allow_identity_conflict
 
     def run(self) -> None:
         try:
-            result = exportar(self.engine, self.project, preview_workspace_root(), use_translation_memory=self.reuse, renpy_language=self.language)
+            result = exportar(self.engine, self.project, preview_workspace_root(), use_translation_memory=self.reuse, renpy_language=self.language, allow_identity_conflict=self.allow_identity_conflict)
         except Exception as exc:
             from translator_core.models import JobResult
             result = JobResult(False, f"Falha na exportação: {exc}")
@@ -1043,7 +1045,16 @@ class MainWindow(QMainWindow):
             self.remember_project(self.export_project, self.export_engine, translated=True)
             self.open_imported_game_button.setEnabled(True)
             self.refresh_memory_data()
-            QMessageBox.information(self, "Importação concluída", self.import_status.text())
+            details = self.import_status.text()
+            if result.report and "files" in result.report:
+                lines = []
+                for entry in result.report["files"]:
+                    reused = entry.get("reused")
+                    reuse_text = str(reused) if reused is not None else "indisponível (exportação antiga)"
+                    lines.append(f"{entry['path']}: {entry['applied']} aplicada(s), {reuse_text} da memória")
+                details += "\n\nPor arquivo:\n" + "\n".join(lines)
+                details += "\n\nRelatório completo: " + str(engine_workspace_dir("renpy", preview_workspace_root()) / "renpy_import_report.json")
+            QMessageBox.information(self, "Importação concluída", details)
         else:
             QMessageBox.critical(self, "Falha na importação", result.message)
 
@@ -1325,6 +1336,12 @@ class MainWindow(QMainWindow):
             self.show_page(1)
             return
         self.export_engine = str(self.engine_combo.currentData())
+        identity_conflict = translation_memory_identity_conflict(project) if self.export_engine == "renpy" and self.reuse_check.isChecked() else None
+        if identity_conflict:
+            answer = QMessageBox.warning(self, "Possível conflito de memória", identity_conflict + "\n\nReutilizar e atualizar esta memória mesmo assim?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                self.automatic_flow = False
+                return
         workspace = engine_workspace_dir(self.export_engine, preview_workspace_root())
         if workspace.exists() and any(workspace.iterdir()):
             if QMessageBox.question(self, "Arquivos existentes", f"A exportação pode substituir arquivos existentes em:\n{workspace}\n\nContinuar?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
@@ -1345,7 +1362,7 @@ class MainWindow(QMainWindow):
         self.generated_path = None
         self.export_status.setText("Exportando textos. Aguarde...")
         self.export_thread = QThread(self)
-        self.export_worker = ExportWorker(self.export_engine, project, self.reuse_check.isChecked(), self.export_language)
+        self.export_worker = ExportWorker(self.export_engine, project, self.reuse_check.isChecked(), self.export_language, bool(identity_conflict))
         self.export_worker.moveToThread(self.export_thread)
         self.export_thread.started.connect(self.export_worker.run)
         self.export_worker.finished.connect(self.export_complete)
@@ -1368,6 +1385,28 @@ class MainWindow(QMainWindow):
         self.export_status.setText("\n".join([result.message, *result.warnings, f"TXT: {self.generated_path}"]))
         self.open_export_button.setEnabled(self.generated_path.is_file())
         self.open_export_folder_button.setEnabled(self.generated_path.is_file())
+        if self.export_engine == "renpy" and result.report:
+            report = result.report
+            top = sorted(report["files"], key=lambda item: item["new"], reverse=True)
+            top = [item for item in top if item["new"]][:10]
+            summary = (f"Total: {report['total']}\nReaproveitadas: {report['reused']}\n"
+                       f"Novas ou alteradas: {report['new']}\n\nTXT: {self.generated_path}")
+            if top:
+                summary += "\n\nArquivos com mais falas novas ou alteradas:\n" + "\n".join(f"{item['path']}: {item['new']}" for item in top)
+            if self.automatic_flow:
+                def confirm_and_continue() -> None:
+                    if QMessageBox.question(self, "Resumo da exportação", summary + "\n\nContinuar o fluxo automático?", QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) != QMessageBox.Yes:
+                        self.automatic_flow = False
+                        return
+                    counts = expected_new_counts_from_plan(self.generated_path.parent)
+                    if counts is not None and sum(counts.values()) == 0:
+                        self.start_import()
+                    else:
+                        self.start_local_translation()
+                self.export_thread.finished.connect(lambda: QTimer.singleShot(0, confirm_and_continue))
+            else:
+                QMessageBox.information(self, "Resumo da exportação", summary)
+            return
         if self.automatic_flow:
             counts = expected_new_counts_from_plan(self.generated_path.parent) if self.export_engine == "renpy" else None
             if counts is not None and sum(counts.values()) == 0:

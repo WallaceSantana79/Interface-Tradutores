@@ -118,6 +118,12 @@ Na importação Ren'Py, o backup é ativado por padrão e sua escolha fica salva
 
 As falas geradas também são verificadas quanto a aspas, quebras de linha e caracteres de controle inválidos. Aspas internas corrigidas automaticamente são registradas como aviso para revisão; a validação não consegue garantir que a tradução preserve o sentido ou que todo código do jogo compile.
 
+Antes de importar, a revisão apresenta avisos sobre aspas, possíveis repetições do original, falas aparentemente vazias ou desproporcionais e texto igual ao original. São indícios sujeitos a falsos positivos; a revisão não altera o TXT. A tabela mostra até 500 ocorrências, com o total indicado.
+
+Na tela Importar, **Backups Ren'Py** lista os backups identificados para o caminho do projeto, mostra os arquivos e cria uma nova cópia antes de restaurar. Por segurança, backups anteriores a esta funcionalidade, sem identificação do projeto, não são restaurados automaticamente. A restauração não reverte a memória de tradução. **Histórico Ren'Py** registra as operações posteriores à atualização; dê dois cliques em uma linha para ver os detalhes. O histórico usa o nome normalizado do jogo, portanto confira o caminho para distinguir jogos com nomes semelhantes.
+
+O botão opcional **Verificar projeto com SDK** executa o Lint do Ren'Py compatível sobre o projeto atual, após confirmação, e salva um relatório no workspace. O SDK pode executar código do jogo e modificar arquivos; use apenas com jogos confiáveis. Essa verificação não testa uma cópia antes da substituição, não substitui o teste do jogo e pode ser cancelada.
+
 A memória também registra o caminho do projeto e os nomes normalizados dos executáveis encontrados. Se outro projeto gerar a mesma chave de memória, mas tiver executáveis diferentes, o aplicativo pede confirmação antes de reutilizá-la. Memórias antigas continuam funcionando e recebem essas informações após uma importação. A verificação é um alerta: nomes de executáveis podem mudar entre versões ou ser compartilhados por jogos diferentes.
 
 Na tela Exportar há opções para dividir/juntar TXT grande:

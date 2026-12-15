@@ -830,20 +830,26 @@ def exportar_renpy(
     else:
         _remove_export_plan(workspace)
 
+    export_report = {
+        "total": total_texts,
+        "reused": reused_count,
+        "new": new_count,
+        "files": [
+            {"path": entry["relpath"], "new": sum(item["status"] == "new" for item in entry["items"])}
+            for entry in plan_files
+        ],
+    }
+    try:
+        from .renpy_review import record_history
+        record_history(workspace, project, "exportação", export_report)
+    except OSError as exc:
+        warnings.append(f"Não foi possível salvar o histórico: {exc}")
     return JobResult(
         success=True,
         message=f"Exportação Ren'Py concluída ({len(export_entries)} arquivos).",
         warnings=warnings,
         generated_files=generated_files,
-        report={
-            "total": total_texts,
-            "reused": reused_count,
-            "new": new_count,
-            "files": [
-                {"path": entry["relpath"], "new": sum(item["status"] == "new" for item in entry["items"])}
-                for entry in plan_files
-            ],
-        },
+        report=export_report,
     )
 
 
@@ -1122,6 +1128,11 @@ def importar_renpy(
         report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError as exc:
         warnings.append(f"Não foi possível salvar o relatório: {exc}")
+    try:
+        from .renpy_review import record_history
+        record_history(workspace, project, "importação", report)
+    except OSError as exc:
+        warnings.append(f"Não foi possível salvar o histórico: {exc}")
     return JobResult(
         success=True,
         message=message,

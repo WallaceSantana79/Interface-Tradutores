@@ -19,6 +19,47 @@ except ImportError:
 
 @unittest.skipIf(QApplication is None, "PySide6 não instalado")
 class PreviewExportTests(unittest.TestCase):
+    def test_sdk_lint_requires_confirmation_and_receives_project(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp, "INTERFACE_TRADUTORES_MEMORY_DIR": tmp}):
+                window = MainWindow()
+                window.project_input.setText(tmp)
+                launcher = MagicMock()
+                launcher.exe_path = Path(tmp) / "renpy.exe"
+                process = MagicMock()
+                with patch("qt_preview.detectar_versao_renpy", return_value="8.5.2"), patch("qt_preview.listar_launchers", return_value=[launcher]), patch("qt_preview.selecionar_launcher_compativel", return_value=launcher), patch("qt_preview.QMessageBox.question", return_value=QMessageBox.Yes), patch("qt_preview.QProcess", return_value=process):
+                    window.run_renpy_lint()
+                args = process.start.call_args.args
+                self.assertEqual(args[0], str(launcher.exe_path))
+                self.assertEqual(args[1][0], str(Path(tmp).resolve()))
+                self.assertEqual(args[1][1], "lint")
+                window.lint_process = None
+                window.close()
+                app.processEvents()
+
+    def test_renpy_review_can_be_cancelled_before_import(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp, "INTERFACE_TRADUTORES_MEMORY_DIR": tmp}):
+                project = Path(tmp) / "Game"
+                tl = project / "game" / "tl" / "portuguese"
+                tl.mkdir(parents=True)
+                (tl / "script.rpy").write_text('# e "This is a longer untranslated sentence"\ne "This is a longer untranslated sentence"\n', encoding="utf-8")
+                from translator_core.orchestrator import exportar
+                from qt_preview import preview_workspace_root
+                self.assertTrue(exportar("renpy", project, preview_workspace_root()).success)
+                txt = preview_workspace_root() / "renpy" / "all_translations.txt"
+                window = MainWindow()
+                def reject_review():
+                    dialog = app.activeModalWidget()
+                    self.assertIsNotNone(dialog)
+                    dialog.reject()
+                QTimer.singleShot(0, reject_review)
+                self.assertFalse(window.confirm_renpy_review(str(project), str(txt)))
+                self.assertIn("longer untranslated", (tl / "script.rpy").read_text(encoding="utf-8"))
+                window.close()
+
     def test_renpy_folder_filters_are_remembered_for_game(self) -> None:
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:

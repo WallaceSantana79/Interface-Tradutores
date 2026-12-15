@@ -7,7 +7,7 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QFile, QFileInfo, QObject, QSettings, QThread, QTimer, Signal, Qt, QUrl, QSize, QRect
+from PySide6.QtCore import QFile, QFileInfo, QObject, QProcess, QSettings, QThread, QTimer, Signal, Qt, QUrl, QSize, QRect
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QPalette, QIcon, QPainter
 from PySide6.QtWidgets import (
     QApplication,
@@ -56,6 +56,7 @@ from translator_core.local_translate import LocalTranslateConfig, translate_docu
 from translator_core.user_paths import downloads_directory
 from translator_core.unity_core import detectar_tabelas_idioma_unity, set_unity_selected_table_for_project
 from translator_core.renpy_core import expected_new_counts_from_plan
+from translator_core.renpy_review import list_backups, list_history, record_history, restore_backup, review_translations
 from translator_core.renpy_prepare import detectar_versao_renpy, detectar_executavel_jogo, abrir_processo_jogo, executar_unren_em_pasta, listar_launchers, selecionar_launcher_compativel, aplicar_force_language
 
 
@@ -404,6 +405,7 @@ class MainWindow(QMainWindow):
         self.export_thread: QThread | None = None
         self.import_thread: QThread | None = None
         self.translation_thread: QThread | None = None
+        self.lint_process: QProcess | None = None
         self.translation_cancel = threading.Event()
         self.automatic_flow = False
         self.generated_path: Path | None = None
@@ -911,7 +913,7 @@ class MainWindow(QMainWindow):
             self.update_renpy_folder_filter_status()
 
     def start_local_translation(self) -> None:
-        if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None:
+        if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None or self.lint_process is not None:
             QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar.")
             return
         if not self.generated_path or not self.generated_path.is_file():
@@ -1022,6 +1024,22 @@ class MainWindow(QMainWindow):
         self.open_import_log_button.setEnabled(False)
         self.open_import_log_button.clicked.connect(self.open_import_log)
         layout.addWidget(self.open_import_log_button, alignment=Qt.AlignLeft)
+        tools_row = QHBoxLayout()
+        self.backup_manager_button = QPushButton("Backups Ren'Py")
+        self.backup_manager_button.clicked.connect(self.open_renpy_backups)
+        self.history_button = QPushButton("Histórico Ren'Py")
+        self.history_button.clicked.connect(self.open_renpy_history)
+        self.lint_button = QPushButton("Verificar projeto com SDK")
+        self.lint_button.clicked.connect(self.run_renpy_lint)
+        self.cancel_lint_button = QPushButton("Cancelar verificação")
+        self.cancel_lint_button.setEnabled(False)
+        self.cancel_lint_button.clicked.connect(self.cancel_renpy_lint)
+        for button in (self.backup_manager_button, self.history_button, self.lint_button, self.cancel_lint_button):
+            button.setVisible(self.engine_combo.currentData() == "renpy")
+            self.engine_combo.currentIndexChanged.connect(lambda _index, b=button: b.setVisible(self.engine_combo.currentData() == "renpy"))
+            tools_row.addWidget(button)
+        tools_row.addStretch()
+        layout.addLayout(tools_row)
         self.open_imported_game_button = QPushButton("Abrir jogo")
         self.open_imported_game_button.setEnabled(False)
         self.open_imported_game_button.clicked.connect(self.open_imported_game)
@@ -1032,6 +1050,178 @@ class MainWindow(QMainWindow):
     def open_import_log(self) -> None:
         if self.import_log_path and Path(self.import_log_path).is_file():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.import_log_path)))
+
+    def open_renpy_history(self) -> None:
+        project = self.renpy_project()
+        if not project:
+            return
+        try:
+            entries = list_history(engine_workspace_dir("renpy", preview_workspace_root()), project)
+        except OSError as exc:
+            QMessageBox.warning(self, "Histórico", str(exc))
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Histórico Ren'Py")
+        dialog.resize(850, 480)
+        layout = QVBoxLayout(dialog)
+        hint = QLabel("Histórico registrado após esta atualização. Confira o caminho: jogos com nomes semelhantes podem compartilhar a lista.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        table = QTableWidget(len(entries), 4)
+        table.setHorizontalHeaderLabels(["Data UTC", "Operação", "Projeto", "Resumo"])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        for row, entry in enumerate(entries):
+            report = entry.get("report", {})
+            files = report.get("files", [])
+            applied = sum(item.get("applied", 0) for item in files if isinstance(item, dict)) if isinstance(files, list) else 0
+            reused = report.get("reused", sum(item.get("reused") or 0 for item in files if isinstance(item, dict)) if isinstance(files, list) else 0)
+            summary = f"Falas: {report.get('total', applied)} | Reaproveitadas: {reused} | Backup: {report.get('backup') or '-'}"
+            for column, value in enumerate((entry.get("time", ""), entry.get("operation", ""), entry.get("project", ""), summary)):
+                table.setItem(row, column, QTableWidgetItem(str(value)))
+        layout.addWidget(table)
+        def show_details(row: int, _column: int) -> None:
+            QMessageBox.information(dialog, "Detalhes do histórico", json.dumps(entries[row], ensure_ascii=False, indent=2))
+        table.cellDoubleClicked.connect(show_details)
+        dialog.exec()
+
+    def open_renpy_backups(self) -> None:
+        if self.import_thread is not None or self.export_thread is not None or self.translation_thread is not None or self.lint_process is not None:
+            QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar antes de restaurar um backup.")
+            return
+        project = self.renpy_project()
+        if not project:
+            return
+        workspace = engine_workspace_dir("renpy", preview_workspace_root())
+        backups = list_backups(workspace, project)
+        if not backups:
+            QMessageBox.information(self, "Backups Ren'Py", "Nenhum backup identificado para este caminho. Backups antigos sem identificação não são restaurados automaticamente.")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Restaurar backup Ren'Py")
+        dialog.resize(700, 400)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("Selecione um backup. Antes de restaurar, uma cópia do estado atual será criada."))
+        listing = QListWidget()
+        for backup in backups:
+            item = QListWidgetItem(f"{backup['path'].name} | {backup['files']} arquivo(s)")
+            item.setData(Qt.UserRole, str(backup["path"]))
+            listing.addItem(item)
+        layout.addWidget(listing)
+        button = QPushButton("Conferir e restaurar")
+        layout.addWidget(button)
+        def restore_selected() -> None:
+            item = listing.currentItem()
+            if item is None:
+                return
+            backup = Path(item.data(Qt.UserRole))
+            try:
+                manifest = json.loads((backup / ".interface_backup.json").read_text(encoding="utf-8"))
+                files = "\n".join(str(entry["path"]) for entry in manifest["files"])
+                if QMessageBox.question(dialog, "Confirmar restauração", f"Projeto: {project}\n\nArquivos a substituir:\n{files}\n\nA memória de tradução não será revertida. Continuar?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return
+                safety = restore_backup(workspace, project, backup)
+                try:
+                    record_history(workspace, project, "restauração", {"backup": str(backup), "safety_backup": str(safety), "files": manifest["files"]})
+                except OSError:
+                    pass
+                QMessageBox.information(dialog, "Backup restaurado", f"Arquivos restaurados. Cópia anterior: {safety}")
+                dialog.accept()
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                QMessageBox.critical(dialog, "Falha na restauração", str(exc))
+        button.clicked.connect(restore_selected)
+        dialog.exec()
+
+    def run_renpy_lint(self) -> None:
+        project = self.renpy_project()
+        if not project:
+            return
+        if self.lint_process is not None or self.import_thread is not None or self.export_thread is not None or self.translation_thread is not None:
+            QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar antes da verificação.")
+            return
+        version = detectar_versao_renpy(project)
+        launcher = selecionar_launcher_compativel(version, listar_launchers(self.launchers_path.text().strip()))
+        if not launcher:
+            QMessageBox.warning(self, "Verificação SDK", "Não foi encontrado um SDK compatível. Detecte a versão do jogo e configure os SDKs em Configurações.")
+            return
+        if QMessageBox.question(self, "Verificação SDK", "O Lint executa código de inicialização do jogo e pode alterar arquivos ou ser demorado. Verifique apenas jogos confiáveis. Ele analisa o projeto atual, não uma cópia antes da importação.\n\nContinuar?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        workspace = engine_workspace_dir("renpy", preview_workspace_root())
+        workspace.mkdir(parents=True, exist_ok=True)
+        from datetime import datetime
+        report = workspace / f"renpy_lint_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.txt"
+        process = QProcess(self)
+        self.lint_process = process
+        self.lint_button.setEnabled(False)
+        self.cancel_lint_button.setEnabled(True)
+        self.import_status.setText("Verificando projeto com o SDK. Aguarde...")
+        def finished(code: int, _status: object) -> None:
+            output = bytes(process.readAllStandardOutput()).decode("utf-8", errors="replace") + bytes(process.readAllStandardError()).decode("utf-8", errors="replace")
+            try:
+                if not report.exists():
+                    report.write_text(output or "Nenhum relatório foi produzido pelo SDK.", encoding="utf-8")
+                self.import_status.setText(f"Verificação SDK encerrada (código {code}). Relatório: {report}")
+            except OSError as exc:
+                self.import_status.setText(f"Verificação SDK encerrada (código {code}), mas não foi possível salvar o relatório: {exc}")
+            self.lint_button.setEnabled(True)
+            self.cancel_lint_button.setEnabled(False)
+            self.lint_process = None
+            process.deleteLater()
+            QMessageBox.information(self, "Verificação SDK", self.import_status.text())
+            if report.is_file():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(report)))
+        process.finished.connect(finished)
+        def failed(error: object) -> None:
+            if error == QProcess.FailedToStart:
+                self.import_status.setText(f"Erro ao iniciar SDK: {process.errorString()}")
+                self.lint_button.setEnabled(True)
+                self.cancel_lint_button.setEnabled(False)
+                self.lint_process = None
+                process.deleteLater()
+                QMessageBox.warning(self, "Verificação SDK", self.import_status.text())
+        process.errorOccurred.connect(failed)
+        process.setWorkingDirectory(str(launcher.exe_path.parent))
+        process.start(str(launcher.exe_path), [str(project.resolve()), "lint", str(report)])
+
+    def cancel_renpy_lint(self) -> None:
+        if self.lint_process is not None:
+            self.lint_process.kill()
+            self.import_status.setText("Cancelando verificação do SDK...")
+
+    def confirm_renpy_review(self, project: str, translated: str) -> bool:
+        try:
+            findings = review_translations(engine_workspace_dir("renpy", preview_workspace_root()), Path(translated), Path(project))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            QMessageBox.warning(self, "Revisão Ren'Py", f"Não foi possível revisar a tradução: {exc}")
+            return False
+        if not findings:
+            return True
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Revisão antes da importação")
+        dialog.resize(1050, 550)
+        layout = QVBoxLayout(dialog)
+        hint = QLabel(f"{len(findings)} fala(s) com avisos. São apenas indícios; revise o TXT se necessário. Mostrando até 500 ocorrências.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        displayed = findings[:500]
+        table = QTableWidget(len(displayed), 4)
+        table.setHorizontalHeaderLabels(["Arquivo / item", "Aviso", "Original", "Tradução"])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        for row, finding in enumerate(displayed):
+            values = (f"{finding['file']} / {finding['index']}", "; ".join(finding["reasons"]), finding["source"], finding["translation"])
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                item.setToolTip(str(value))
+                table.setItem(row, column, item)
+        layout.addWidget(table)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("Continuar importação")
+        buttons.button(QDialogButtonBox.Cancel).setText("Voltar para revisar")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        return dialog.exec() == QDialog.Accepted
 
     def open_imported_game(self) -> None:
         if not self.export_project:
@@ -1055,7 +1245,7 @@ class MainWindow(QMainWindow):
 
     def start_import(self) -> None:
         self.automatic_flow = False
-        if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None:
+        if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None or self.lint_process is not None:
             QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar.")
             return
         project = self.project_input.text().strip()
@@ -1078,6 +1268,8 @@ class MainWindow(QMainWindow):
             answer = QMessageBox.warning(self, "Alertas na pré-validação", "\n".join(result.warnings) + "\n\nDeseja continuar?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if answer != QMessageBox.Yes:
                 return
+        if self.export_engine == "renpy" and not self.confirm_renpy_review(project, translated):
+            return
         self.import_button.setEnabled(False)
         self.export_button.setEnabled(False)
         self.import_status.setText("Importando tradução. Aguarde...")
@@ -1387,7 +1579,7 @@ class MainWindow(QMainWindow):
         event.acceptProposedAction()
 
     def start_automatic_flow(self) -> None:
-        if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None:
+        if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None or self.lint_process is not None:
             QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar.")
             return
         if QMessageBox.question(self, "Fluxo automático", "Exportar, traduzir com Ollama e importar no jogo? A pré-validação será exibida se houver alertas.", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
@@ -1396,7 +1588,7 @@ class MainWindow(QMainWindow):
         self.start_export()
 
     def start_export(self) -> None:
-        if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None:
+        if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None or self.lint_process is not None:
             QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar.")
             return
         project = self.project_input.text().strip()
@@ -1495,6 +1687,10 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Pasta do TXT", "Não foi possível abrir a pasta do TXT.")
 
     def closeEvent(self, event) -> None:
+        if self.lint_process is not None:
+            QMessageBox.information(self, "Verificação em andamento", "Aguarde a verificação do SDK terminar antes de fechar.")
+            event.ignore()
+            return
         if self.translation_thread is not None and self.translation_thread.isRunning():
             QMessageBox.information(self, "Tradução em andamento", "Cancele ou aguarde a tradução local antes de fechar.")
             event.ignore()

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import shutil
+import hashlib
+import json
 from datetime import datetime
 from pathlib import Path
 
@@ -38,5 +40,15 @@ def create_backup_snapshot(
         dst = backup_root / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
+
+    if engine == "renpy":
+        manifest = {
+            "project": str(project),
+            "files": [
+                {"path": src.resolve().relative_to(project).as_posix(), "sha256": hashlib.sha256((backup_root / src.resolve().relative_to(project)).read_bytes()).hexdigest()}
+                for src in files_to_backup
+            ],
+        }
+        (backup_root / ".interface_backup.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     return backup_root

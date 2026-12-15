@@ -112,7 +112,11 @@ O reaproveitamento usa correspondência exata do texto original protegido. Uma f
 
 Após exportar, o resumo mostra o total, as falas reaproveitadas, as novas ou alteradas e os arquivos com mais falas pendentes. Não é possível distinguir com segurança falas novas de alteradas, por isso elas aparecem juntas. No fluxo automático é possível interromper antes da tradução ou importação.
 
+Na tela Exportar, **Escolher pastas Ren'Py a ignorar** permite marcar pastas dentro de `game/tl/<idioma>`. As subpastas também são ignoradas, sem excluir arquivos, e a escolha é lembrada pelo nome normalizado do jogo para uso em novas versões. Jogos diferentes com o mesmo nome normalizado podem compartilhar essa preferência, então confira a lista antes de exportar. O filtro reduz o texto a traduzir, mas não garante acelerar o carregamento do jogo.
+
 Na importação Ren'Py, o backup é ativado por padrão e sua escolha fica salva. O app prepara arquivos temporários e confere o plano, as falas e os placeholders antes de substituir os arquivos; se o projeto mudou após a exportação, exporte novamente. O resumo por arquivo fica em `renpy_import_report.json` no workspace, junto ao log detalhado `renpy_import_log.txt`. A validação não substitui a compilação do Ren'Py. As substituições são individuais: uma falha durante essa etapa pode deixar alterações parciais, e a mensagem informa os arquivos já substituídos e o caminho do backup, quando ativado.
+
+As falas geradas também são verificadas quanto a aspas, quebras de linha e caracteres de controle inválidos. Aspas internas corrigidas automaticamente são registradas como aviso para revisão; a validação não consegue garantir que a tradução preserve o sentido ou que todo código do jogo compile.
 
 A memória também registra o caminho do projeto e os nomes normalizados dos executáveis encontrados. Se outro projeto gerar a mesma chave de memória, mas tiver executáveis diferentes, o aplicativo pede confirmação antes de reutilizá-la. Memórias antigas continuam funcionando e recebem essas informações após uma importação. A verificação é um alerta: nomes de executáveis podem mudar entre versões ou ser compartilhados por jogos diferentes.
 

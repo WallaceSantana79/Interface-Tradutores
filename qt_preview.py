@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFileIconProvider,
     QFrame,
@@ -46,6 +48,7 @@ from translator_core.renpy_core import (
     translation_memory_root,
     _memory_game_key,
     translation_memory_identity_conflict,
+    resolve_renpy_portuguese_dir,
 )
 from translator_core.orchestrator import exportar, importar, pre_validar_importacao, engine_workspace_dir, translation_filename_for_engine
 from translator_core.text_parts import split_text_file, merge_parts_into_target, MANIFEST_FILENAME
@@ -134,15 +137,16 @@ class LibraryScanWorker(QObject):
 class ExportWorker(QObject):
     finished = Signal(object)
 
-    def __init__(self, engine: str, project: str, reuse: bool, language: str = "portuguese", allow_identity_conflict: bool = False) -> None:
+    def __init__(self, engine: str, project: str, reuse: bool, language: str = "portuguese", allow_identity_conflict: bool = False, excluded_folders: list[str] | None = None) -> None:
         super().__init__()
         self.engine, self.project, self.reuse = engine, project, reuse
         self.language = language
         self.allow_identity_conflict = allow_identity_conflict
+        self.excluded_folders = excluded_folders or []
 
     def run(self) -> None:
         try:
-            result = exportar(self.engine, self.project, preview_workspace_root(), use_translation_memory=self.reuse, renpy_language=self.language, allow_identity_conflict=self.allow_identity_conflict)
+            result = exportar(self.engine, self.project, preview_workspace_root(), use_translation_memory=self.reuse, renpy_language=self.language, allow_identity_conflict=self.allow_identity_conflict, renpy_excluded_folders=self.excluded_folders)
         except Exception as exc:
             from translator_core.models import JobResult
             result = JobResult(False, f"Falha na exportação: {exc}")
@@ -789,6 +793,19 @@ class MainWindow(QMainWindow):
         self.reuse_check = QCheckBox("Reaproveitar traduções anteriores (Ren'Py)")
         self.reuse_check.setChecked(True)
         layout.addWidget(self.reuse_check)
+        self.folder_filter_button = QPushButton("Escolher pastas Ren'Py a ignorar")
+        self.folder_filter_button.clicked.connect(self.choose_renpy_excluded_folders)
+        self.folder_filter_button.setVisible(self.engine_combo.currentData() == "renpy")
+        self.engine_combo.currentIndexChanged.connect(lambda: self.folder_filter_button.setVisible(self.engine_combo.currentData() == "renpy"))
+        layout.addWidget(self.folder_filter_button, alignment=Qt.AlignLeft)
+        self.folder_filter_status = QLabel()
+        self.folder_filter_status.setObjectName("muted")
+        self.folder_filter_status.setWordWrap(True)
+        self.folder_filter_status.setVisible(self.engine_combo.currentData() == "renpy")
+        self.engine_combo.currentIndexChanged.connect(lambda: self.folder_filter_status.setVisible(self.engine_combo.currentData() == "renpy"))
+        self.project_input.textChanged.connect(self.update_renpy_folder_filter_status)
+        self.update_renpy_folder_filter_status()
+        layout.addWidget(self.folder_filter_status)
         self.export_button = QPushButton("Exportar textos")
         self.export_button.setObjectName("primary")
         self.export_button.clicked.connect(self.start_export)
@@ -839,6 +856,59 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.keep_parts_check)
         layout.addStretch()
         return page
+
+    def renpy_excluded_folders(self, project: str) -> list[str]:
+        raw = self.settings.value(f"renpy/excluded_folders/{_memory_game_key(project)}", "[]")
+        try:
+            folders = json.loads(str(raw))
+        except (ValueError, TypeError):
+            return []
+        return [value for value in folders if isinstance(value, str)] if isinstance(folders, list) else []
+
+    def update_renpy_folder_filter_status(self, *_args: object) -> None:
+        project = self.project_input.text().strip()
+        excluded = self.renpy_excluded_folders(project) if project else []
+        self.folder_filter_status.setText("Pastas ignoradas: " + (", ".join(excluded) if excluded else "nenhuma"))
+
+    def choose_renpy_excluded_folders(self) -> None:
+        project = self.project_input.text().strip()
+        root = resolve_renpy_portuguese_dir(Path(project), self.language_input.text().strip()) if project else None
+        if not root or not root.is_dir():
+            QMessageBox.warning(self, "Pastas Ren'Py", "Selecione um projeto Ren'Py com a pasta de tradução gerada pelo launcher.")
+            return
+        saved = set(self.renpy_excluded_folders(project))
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Pastas Ren'Py a ignorar")
+        dialog.resize(600, 460)
+        layout = QVBoxLayout(dialog)
+        hint = QLabel("Marque as pastas que não deseja exportar. As subpastas também serão ignoradas. Nenhum arquivo será apagado.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        folder_list = QListWidget()
+        found = set()
+        for folder in sorted((path for path in root.rglob("*") if path.is_dir() and not path.is_symlink()), key=lambda path: str(path).casefold()):
+            relative = folder.relative_to(root).as_posix()
+            found.add(relative)
+            item = QListWidgetItem(relative)
+            item.setData(Qt.UserRole, relative)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if relative in saved else Qt.Unchecked)
+            folder_list.addItem(item)
+        for relative in sorted(saved - found):
+            item = QListWidgetItem(f"{relative} (não encontrada nesta versão)")
+            item.setData(Qt.UserRole, relative)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked)
+            folder_list.addItem(item)
+        layout.addWidget(folder_list)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.Accepted:
+            selected = {folder_list.item(i).data(Qt.UserRole) for i in range(folder_list.count()) if folder_list.item(i).checkState() == Qt.Checked}
+            self.settings.setValue(f"renpy/excluded_folders/{_memory_game_key(project)}", json.dumps(sorted(selected), ensure_ascii=False))
+            self.update_renpy_folder_filter_status()
 
     def start_local_translation(self) -> None:
         if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None:
@@ -1362,7 +1432,8 @@ class MainWindow(QMainWindow):
         self.generated_path = None
         self.export_status.setText("Exportando textos. Aguarde...")
         self.export_thread = QThread(self)
-        self.export_worker = ExportWorker(self.export_engine, project, self.reuse_check.isChecked(), self.export_language, bool(identity_conflict))
+        excluded = self.renpy_excluded_folders(project) if self.export_engine == "renpy" else []
+        self.export_worker = ExportWorker(self.export_engine, project, self.reuse_check.isChecked(), self.export_language, bool(identity_conflict), excluded)
         self.export_worker.moveToThread(self.export_thread)
         self.export_thread.started.connect(self.export_worker.run)
         self.export_worker.finished.connect(self.export_complete)

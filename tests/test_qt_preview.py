@@ -19,6 +19,29 @@ except ImportError:
 
 @unittest.skipIf(QApplication is None, "PySide6 não instalado")
 class PreviewExportTests(unittest.TestCase):
+    def test_renpy_folder_filters_are_remembered_for_game(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            settings_path = str(Path(tmp) / "settings.ini")
+            project = Path(tmp) / "Example v0.4 pc"
+            (project / "game" / "tl" / "portuguese" / "gallery").mkdir(parents=True)
+            with patch.dict(os.environ, {"INTERFACE_TRADUTORES_MEMORY_DIR": tmp}), patch("qt_preview.QSettings", side_effect=lambda *_: QSettings(settings_path, QSettings.IniFormat)):
+                window = MainWindow()
+                window.project_input.setText(str(project))
+                def select_folder():
+                    from PySide6.QtWidgets import QDialog, QListWidget
+                    dialog = app.activeModalWidget()
+                    self.assertIsInstance(dialog, QDialog)
+                    listing = dialog.findChild(QListWidget)
+                    listing.item(0).setCheckState(Qt.Checked)
+                    dialog.accept()
+                QTimer.singleShot(0, select_folder)
+                window.choose_renpy_excluded_folders()
+                self.assertEqual(window.renpy_excluded_folders(str(project)), ["gallery"])
+                self.assertEqual(window.renpy_excluded_folders(str(Path(tmp) / "Example v0.5 pc")), ["gallery"])
+                self.assertEqual(window.renpy_excluded_folders(str(Path(tmp) / "Different Game")), [])
+                self.assertIn("gallery", window.folder_filter_status.text())
+                window.close()
     def test_unity_controls_follow_selected_engine(self) -> None:
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:

@@ -115,6 +115,7 @@ def exportar(
     use_translation_memory: bool = True,
     renpy_language: str = "portuguese",
     allow_identity_conflict: bool = False,
+    renpy_excluded_folders: list[str] | None = None,
 ) -> JobResult:
     normalized = normalize_engine(engine)
     project = Path(project_dir)
@@ -125,7 +126,7 @@ def exportar(
         return valid
 
     if normalized == ENGINE_RENPY:
-        return exportar_renpy(project, workspace, use_translation_memory=use_translation_memory, language=renpy_language, allow_identity_conflict=allow_identity_conflict)
+        return exportar_renpy(project, workspace, use_translation_memory=use_translation_memory, language=renpy_language, allow_identity_conflict=allow_identity_conflict, excluded_folders=renpy_excluded_folders)
     if normalized == ENGINE_RPGM:
         return exportar_rpgm(project, workspace)
     if normalized == ENGINE_UNITY:

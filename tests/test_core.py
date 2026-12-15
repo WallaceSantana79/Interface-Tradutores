@@ -18,6 +18,43 @@ from translator_core.renpy_core import (
 
 
 class CoreWorkflowTests(unittest.TestCase):
+    def test_renpy_excludes_selected_subfolders_only(self) -> None:
+        project = self.root / "Filter Game"
+        tl = project / "game" / "tl" / "portuguese"
+        for folder in ("gallery/nested", "versions", "story"):
+            (tl / folder).mkdir(parents=True)
+            (tl / folder / "script.rpy").write_text(f'# e "{folder}"\ne "{folder}"\n', encoding="utf-8")
+        result = exportar("renpy", project, self.workspace, renpy_excluded_folders=["gallery", "versions"])
+        self.assertTrue(result.success, result.message)
+        txt = (self.workspace / "renpy" / "all_translations.txt").read_text(encoding="utf-8-sig")
+        self.assertIn("story", txt)
+        self.assertNotIn("gallery", txt)
+        self.assertNotIn("versions", txt)
+        self.assertTrue((tl / "gallery" / "nested" / "script.rpy").exists())
+        invalid = exportar("renpy", project, self.workspace, renpy_excluded_folders=["../story"])
+        self.assertFalse(invalid.success)
+
+    def test_renpy_invalid_text_fails_before_replacement_and_quotes_are_reported(self) -> None:
+        project = self.root / "Validation Game"
+        tl = project / "game" / "tl" / "portuguese"
+        tl.mkdir(parents=True)
+        script = tl / "script.rpy"
+        original = '# e "Hello"\ne "Hello"\n'
+        script.write_text(original, encoding="utf-8")
+        self.assertTrue(exportar("renpy", project, self.workspace).success)
+        txt = self.workspace / "renpy" / "all_translations.txt"
+        content = txt.read_text(encoding="utf-8-sig")
+        for invalid in ("texto\x00invalido", "texto\nquebrado", "texto\\"):
+            txt.write_text(content.replace("Hello", invalid), encoding="utf-8-sig")
+            result = importar("renpy", project, self.workspace, txt, criar_backup=False)
+            self.assertFalse(result.success, invalid)
+            self.assertEqual(script.read_text(encoding="utf-8"), original)
+        txt.write_text(content.replace("Hello", 'Oi "voce"'), encoding="utf-8-sig")
+        result = importar("renpy", project, self.workspace, txt, criar_backup=False)
+        self.assertTrue(result.success, result.message)
+        self.assertTrue(result.report["files"][0]["warnings"])
+        self.assertIn(r'\"voce\"', script.read_text(encoding="utf-8-sig"))
+
     def test_renpy_memory_identity_detects_conflicting_executable(self) -> None:
         first = self.root / "Shared Game v0.4 pc"
         first_tl = first / "game" / "tl" / "portuguese"

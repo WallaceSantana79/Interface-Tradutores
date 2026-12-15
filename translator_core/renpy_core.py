@@ -316,16 +316,25 @@ def resolve_renpy_portuguese_dir(project_dir: str | Path, language: str = "portu
     return None
 
 
-def _collect_renpy_files(project: Path, language: str = "portuguese") -> list[Path]:
+def _collect_renpy_files(project: Path, language: str = "portuguese", excluded_folders: list[str] | None = None) -> list[Path]:
     # O fluxo Ren'Py deve trabalhar somente em game/tl/portuguese (ou equivalente se o
     # usuário selecionar game/ ou tl/ diretamente), sem alterar game/*.rpy nem renpy/common.
     tl_portuguese_dir = resolve_renpy_portuguese_dir(project, language)
     if not tl_portuguese_dir:
         return []
 
+    excluded = set()
+    for raw in excluded_folders or []:
+        relative = Path(raw)
+        if relative.is_absolute() or not relative.parts or any(part in ("..", ".") for part in relative.parts):
+            raise ValueError(f"Pasta de exclusão inválida: {raw}")
+        excluded.add(tuple(part.casefold() for part in relative.parts))
     files: list[Path] = []
     for p in tl_portuguese_dir.rglob("*.rpy"):
         if not p.is_file():
+            continue
+        parts = tuple(part.casefold() for part in p.relative_to(tl_portuguese_dir).parts[:-1])
+        if any(parts[:len(folder)] == folder for folder in excluded):
             continue
         files.append(p)
 
@@ -483,6 +492,28 @@ def corrigir_aspas(text: str) -> str:
     text = _escape_renpy_inner_quotes(text)
     text = re.sub(r'\\"(\[.*?\])\\"', r"'\1'", text)
     return text
+
+
+def _validate_translation_fragment(translation: str, placeholders: list[str]) -> list[str]:
+    """Validate only the generated string, not arbitrary pre-existing Ren'Py code."""
+    if any(ord(char) < 32 or ord(char) == 127 for char in translation):
+        raise ValueError("a tradução contém quebra de linha ou caractere de controle inválido")
+    restored = corrigir_aspas(restaurar_placeholders(translation, placeholders))
+    if any(ord(char) < 32 or ord(char) == 127 for char in restored):
+        raise ValueError("a fala restaurada contém caractere de controle inválido")
+    fragment = f'"{restored}"'
+    quotes = 0
+    backslashes = 0
+    for char in fragment:
+        if char == '"' and backslashes % 2 == 0:
+            quotes += 1
+        backslashes = backslashes + 1 if char == "\\" else 0
+    if quotes != 2:
+        raise ValueError("aspas desbalanceadas na fala gerada")
+    notices = []
+    if _escape_renpy_inner_quotes(translation) != translation:
+        notices.append("aspas internas foram escapadas automaticamente; confira o contexto")
+    return notices
 
 
 def reintegrar(path: Path, traducoes: list[str], ph_map: list[list[str]], log: TextIO, *, output_path: Path | None = None) -> None:
@@ -668,6 +699,7 @@ def exportar_renpy(
     use_translation_memory: bool = True,
     language: str = "portuguese",
     allow_identity_conflict: bool = False,
+    excluded_folders: list[str] | None = None,
 ) -> JobResult:
     project = Path(project_dir)
     conflict = translation_memory_identity_conflict(project) if use_translation_memory else None
@@ -675,12 +707,15 @@ def exportar_renpy(
         return JobResult(success=False, message=conflict)
     workspace = ensure_directory(workspace_dir)
 
-    arquivos_rpy = _collect_renpy_files(project, language)
+    try:
+        arquivos_rpy = _collect_renpy_files(project, language, excluded_folders)
+    except ValueError as exc:
+        return JobResult(success=False, message=str(exc))
 
     if not arquivos_rpy:
         return JobResult(
             success=False,
-            message="Nenhum arquivo .rpy encontrado na pasta selecionada.",
+            message="Nenhum arquivo .rpy encontrado para exportação. Confira a pasta de tradução e os filtros selecionados.",
         )
 
     export_entries: list[tuple[str, list[str], list[list[str]]]] = []
@@ -1008,14 +1043,26 @@ def importar_renpy(
                 if len(t_map[chave]) != len(p_map[chave]):
                     raise ValueError(f"{mapa_arquivos[chave]}: quantidade de traduções e placeholders não corresponde.")
                 items = plan_by_key.get(chave, {}).get("items", [])
+                sources, source_placeholders = extrair_textos(full)
                 if plan is not None:
-                    sources, placeholders = extrair_textos(full)
-                    if sources != [item.get("source", "") for item in items] or placeholders != p_map[chave]:
+                    if sources != [item.get("source", "") for item in items] or source_placeholders != p_map[chave]:
                         raise ValueError(f"{mapa_arquivos[chave]} mudou desde a exportação. Exporte novamente.")
-                    for index, (source, translation) in enumerate(zip(sources, t_map[chave])):
-                        pattern = r"\[PLACEHOLDER_\d+\]"
-                        if Counter(re.findall(pattern, source)) != Counter(re.findall(pattern, translation)):
-                            raise ValueError(f"Placeholders alterados em {mapa_arquivos[chave]}, item {index + 1}.")
+                if len(sources) != len(t_map[chave]) or source_placeholders != p_map[chave]:
+                    raise ValueError(f"Estrutura ou placeholders de {mapa_arquivos[chave]} não correspondem à exportação.")
+                file_warnings: list[str] = []
+                for index, (source, translation) in enumerate(zip(sources, t_map[chave])):
+                    pattern = r"\[PLACEHOLDER_\d+\]"
+                    if Counter(re.findall(pattern, source)) != Counter(re.findall(pattern, translation)):
+                        raise ValueError(f"Placeholders alterados em {mapa_arquivos[chave]}, item {index + 1}.")
+                    try:
+                        notices = _validate_translation_fragment(translation, p_map[chave][index])
+                    except ValueError as exc:
+                        raise ValueError(f"{mapa_arquivos[chave]}, item {index + 1}: {exc}.") from exc
+                    for notice in notices:
+                        file_warnings.append(f"{mapa_arquivos[chave]}, item {index + 1}: {notice}.")
+                warnings.extend(file_warnings)
+                for warning in file_warnings:
+                    log.write(f"[AVISO] {warning}\n")
                 original_hash = hashlib.sha256(full.read_bytes()).digest()
                 with tempfile.NamedTemporaryFile(prefix=".tradutores_", suffix=".tmp", dir=full.parent, delete=False) as temp:
                     temporary = Path(temp.name)
@@ -1036,7 +1083,7 @@ def importar_renpy(
                     if expected != applied_indices:
                         raise ValueError(f"Nem todas as falas de {mapa_arquivos[chave]} puderam ser aplicadas; consulte o log.")
                 reused = sum(1 for index in applied_indices if index < len(items) and items[index].get("status") == "memory")
-                file_reports.append({"path": mapa_arquivos[chave], "applied": len(applied_indices), "reused": reused if plan is not None else None, "warnings": []})
+                file_reports.append({"path": mapa_arquivos[chave], "applied": len(applied_indices), "reused": reused if plan is not None else None, "warnings": file_warnings})
             if criar_backup and targets:
                 backup_dir = create_backup_snapshot("renpy", project, workspace, targets)
             for full, _temporary, original_hash in staged:

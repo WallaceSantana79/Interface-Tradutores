@@ -92,9 +92,15 @@ Para executar o app distribuído no Linux, rode o binário `InterfaceTradutores`
 
 Na Visão geral, a biblioteca permite adicionar pastas de jogos, alternar entre grade e lista e atualizar a busca. O duplo clique tenta abrir o jogo.
 
-Na tela Exportar também existe a opção **Exportar + traduzir + importar automaticamente**.
+Na tela **Tradução automática** existe a opção **Exportar + traduzir + importar automaticamente**.
 Ela traduz o TXT exportado localmente via Ollama, salva uma cópia traduzida no workspace e então roda a importação normal.
 Se a tradução local falhar (serviço offline, timeout, cancelamento), o app mantém o TXT exportado pronto para o fluxo manual.
+
+Na tela **Tradução automática**, a seleção de tradutor oferece Ollama ou **Google não oficial (experimental)**, somente para TXT Ren'Py. Ele envia falas pela internet a um serviço não oficial, sem chave de API; funcionamento, limites e privacidade não são garantidos. Antes de enviar, o aplicativo pede confirmação. O serviço pode bloquear requisições ou parar de funcionar sem aviso; não há tentativa de contornar bloqueios. O Ollama e a tradução manual continuam disponíveis.
+
+O Google experimental agrupa até oito falas por solicitação e processa até três lotes simultâneos. Falas protegidas idênticas são reutilizadas durante a mesma execução. Os identificadores e placeholders de cada lote são conferidos; se a resposta for ambígua, o lote é refeito fala por fala. Limites de acesso e erros de rede não são contornados. O resultado informa tempo, requisições, repetições reaproveitadas e lotes refeitos.
+
+O TXT original permanece intacto e o resultado é salvo como `all_translations.google_ptbr.txt` apenas ao concluir. Em caso de cancelamento ou erro, um arquivo `.checkpoint.json` no workspace guarda o progresso, incluindo texto das falas, para retomá-lo com o mesmo TXT. Se o TXT mudar ou o progresso estiver inválido, o app oferece apagar somente esse progresso e começar novamente, após confirmação. O app verifica marcadores e placeholders, mas não garante a qualidade da tradução. Falas com mais de 4.000 caracteres exigem tradução manual nesta versão.
 
 ### Memória de tradução Ren'Py
 

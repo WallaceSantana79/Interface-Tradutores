@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -9,7 +10,7 @@ from unittest.mock import MagicMock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PySide6.QtCore import QEventLoop, QMimeData, QPoint, QPointF, QSettings, Qt, QTimer, QUrl
+    from PySide6.QtCore import QEventLoop, QMimeData, QPoint, QPointF, QSettings, QThread, Qt, QTimer, QUrl
     from PySide6.QtGui import QDragEnterEvent, QDropEvent
     from PySide6.QtWidgets import QApplication, QMessageBox
     from qt_preview import MainWindow, scan_game_folders
@@ -19,6 +20,116 @@ except ImportError:
 
 @unittest.skipIf(QApplication is None, "PySide6 não instalado")
 class PreviewExportTests(unittest.TestCase):
+    def test_translation_progress_updates_on_gui_thread(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp, "INTERFACE_TRADUTORES_MEMORY_DIR": tmp}):
+                from qt_preview import UnofficialTranslationWorker
+                from translator_core.models import JobResult
+                window = MainWindow()
+                progress_threads = []
+                set_text = window.translation_status.setText
+                def record_text(value):
+                    progress_threads.append(QThread.currentThread() == app.thread())
+                    set_text(value)
+                thread = QThread()
+                worker = UnofficialTranslationWorker(Path(tmp) / "example.txt", threading.Event())
+                worker.moveToThread(thread)
+                loop = QEventLoop()
+                thread.started.connect(worker.run)
+                worker.progress.connect(window.update_translation_progress, Qt.QueuedConnection)
+                worker.finished.connect(thread.quit)
+                worker.finished.connect(worker.deleteLater)
+                thread.finished.connect(loop.quit)
+                def fake_translate(config):
+                    for index in range(1, 3001):
+                        config.progress_callback(index, 3000)
+                    return JobResult(True, "ok")
+                with patch("qt_preview.translate_renpy_unofficial", side_effect=fake_translate), patch.object(window.translation_status, "setText", side_effect=record_text):
+                    thread.start()
+                    QTimer.singleShot(10000, loop.quit)
+                    loop.exec()
+                    self.assertTrue(thread.wait(10000))
+                    app.processEvents()
+                self.assertTrue(progress_threads)
+                self.assertTrue(all(progress_threads))
+                self.assertIn("3000/3000", window.translation_status.text())
+                window.close()
+                app.processEvents()
+
+    def test_checkpoint_conflict_confirmation_deletes_only_checkpoint_and_restarts(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp, "INTERFACE_TRADUTORES_MEMORY_DIR": tmp}):
+                from translator_core.models import JobResult
+                from translator_core.unofficial_translate import output_path_for
+                window = MainWindow()
+                source = Path(tmp) / "all_translations.txt"
+                source.write_text("original", encoding="utf-8")
+                output = output_path_for(source)
+                output.write_text("tradução anterior", encoding="utf-8")
+                checkpoint = output.with_suffix(output.suffix + ".checkpoint.json")
+                checkpoint.write_text("progresso antigo", encoding="utf-8")
+                window.generated_path = source
+                window.automatic_flow = True
+                result = JobResult(False, "Progresso incompatível", report={"kind": "checkpoint_conflict", "checkpoint": str(checkpoint)})
+                with patch("qt_preview.QMessageBox.question", return_value=QMessageBox.No):
+                    window.local_translation_complete(result)
+                self.assertTrue(checkpoint.exists())
+                window.automatic_flow = True
+                with patch("qt_preview.QMessageBox.question", return_value=QMessageBox.Yes), patch.object(window, "_launch_translation") as launch:
+                    window.local_translation_complete(result)
+                    app.processEvents()
+                    launch.assert_called_once_with("google-unofficial", "")
+                self.assertFalse(checkpoint.exists())
+                self.assertEqual(source.read_text(encoding="utf-8"), "original")
+                self.assertEqual(output.read_text(encoding="utf-8"), "tradução anterior")
+                self.assertTrue(window.automatic_flow)
+                window.close()
+    def test_automatic_translation_page_displays_only_selected_provider(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            with patch.dict(os.environ, {"INTERFACE_TRADUTORES_MEMORY_DIR": tmp}), patch("qt_preview.QSettings", side_effect=lambda *_: QSettings(str(Path(tmp) / "settings.ini"), QSettings.IniFormat)):
+                window = MainWindow()
+                window.show()
+                window.show_page(3)
+                app.processEvents()
+                self.assertEqual(window.breadcrumb.text(), "TRADUÇÃO AUTOMÁTICA")
+                self.assertTrue(window.ollama_model.isVisible())
+                window.translation_provider.setCurrentIndex(window.translation_provider.findData("google-unofficial"))
+                app.processEvents()
+                self.assertFalse(window.ollama_model.isVisible())
+                self.assertEqual(window.provider_details.currentIndex(), 1)
+                window.show_page(4)
+                self.assertEqual(window.breadcrumb.text(), "IMPORTAR")
+                window.show_page(6)
+                self.assertEqual(window.breadcrumb.text(), "CONFIGURAÇÕES")
+                window.close()
+                app.processEvents()
+
+    def test_unofficial_translator_requires_consent_and_remembers_choice(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            settings = str(Path(tmp) / "settings.ini")
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp, "INTERFACE_TRADUTORES_MEMORY_DIR": tmp}), patch("qt_preview.QSettings", side_effect=lambda *_: QSettings(settings, QSettings.IniFormat)):
+                window = MainWindow()
+                window.translation_provider.setCurrentIndex(window.translation_provider.findData("google-unofficial"))
+                self.assertFalse(window.ollama_model.isEnabled())
+                txt = Path(tmp) / "all_translations.txt"
+                txt.write_text("=== ARQUIVO_000 ===\nHello\n", encoding="utf-8")
+                window.generated_path = txt
+                window.export_engine = "renpy"
+                with patch("qt_preview.QMessageBox.question", return_value=QMessageBox.No) as question:
+                    window.start_local_translation()
+                self.assertTrue(question.called)
+                self.assertIsNone(window.translation_thread)
+                window.settings.sync()
+                window.close()
+                other = MainWindow()
+                self.assertEqual(other.translation_provider.currentData(), "google-unofficial")
+                other.close()
+                app.processEvents()
+
     def test_sdk_lint_requires_confirmation_and_receives_project(self) -> None:
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:

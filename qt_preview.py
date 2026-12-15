@@ -7,7 +7,7 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QFile, QFileInfo, QObject, QProcess, QSettings, QThread, QTimer, Signal, Qt, QUrl, QSize, QRect
+from PySide6.QtCore import QFile, QFileInfo, QObject, QProcess, QSettings, QThread, QTimer, Signal, Slot, Qt, QUrl, QSize, QRect
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QPalette, QIcon, QPainter
 from PySide6.QtWidgets import (
     QApplication,
@@ -53,6 +53,7 @@ from translator_core.renpy_core import (
 from translator_core.orchestrator import exportar, importar, pre_validar_importacao, engine_workspace_dir, translation_filename_for_engine
 from translator_core.text_parts import split_text_file, merge_parts_into_target, MANIFEST_FILENAME
 from translator_core.local_translate import LocalTranslateConfig, translate_document_local, DEFAULT_MODEL
+from translator_core.unofficial_translate import UnofficialTranslateConfig, output_path_for, translate_renpy_unofficial
 from translator_core.user_paths import downloads_directory
 from translator_core.unity_core import detectar_tabelas_idioma_unity, set_unity_selected_table_for_project
 from translator_core.renpy_core import expected_new_counts_from_plan
@@ -65,6 +66,11 @@ APP_VERSION = "PySide6"
 THEME_KEY = "appearance/theme"
 LIGHT_THEME = "light"
 DARK_THEME = "dark"
+PAGE_PROJECT = 1
+PAGE_EXPORT = 2
+PAGE_TRANSLATE = 3
+PAGE_IMPORT = 4
+PAGE_SETTINGS = 6
 
 
 def default_unren_folder() -> Path | None:
@@ -180,14 +186,45 @@ class LocalTranslationWorker(QObject):
         self.source, self.model, self.cancel = source, model, cancel
 
     def run(self) -> None:
+        last_progress = 0.0
+        def report_progress(done: int, total: int) -> None:
+            nonlocal last_progress
+            now = time.monotonic()
+            if done == total or now - last_progress >= 0.1:
+                self.progress.emit(done, total)
+                last_progress = now
         try:
             result = translate_document_local(LocalTranslateConfig(
                 input_path=self.source, output_dir=self.source.parent, model=self.model,
-                cancel_event=self.cancel, progress_callback=self.progress.emit,
+                cancel_event=self.cancel, progress_callback=report_progress,
             ))
         except Exception as exc:
             from translator_core.models import JobResult
             result = JobResult(False, f"Falha na tradução local: {exc}")
+        self.finished.emit(result)
+
+
+class UnofficialTranslationWorker(QObject):
+    finished = Signal(object)
+    progress = Signal(int, int)
+
+    def __init__(self, source: Path, cancel: threading.Event) -> None:
+        super().__init__()
+        self.source, self.cancel = source, cancel
+
+    def run(self) -> None:
+        last_progress = 0.0
+        def report_progress(done: int, total: int) -> None:
+            nonlocal last_progress
+            now = time.monotonic()
+            if done == total or now - last_progress >= 0.1:
+                self.progress.emit(done, total)
+                last_progress = now
+        try:
+            result = translate_renpy_unofficial(UnofficialTranslateConfig(self.source, self.cancel, report_progress))
+        except Exception as exc:
+            from translator_core.models import JobResult
+            result = JobResult(False, f"Falha na tradução: {exc}")
         self.finished.emit(result)
 
 
@@ -453,6 +490,7 @@ class MainWindow(QMainWindow):
             ("Visão geral", self._build_overview_page()),
             ("Projeto", self._build_project_page()),
             ("Exportar", self._build_export_page()),
+            ("Tradução automática", self._build_translation_page()),
             ("Importar", self._build_import_page()),
             ("Memórias Ren'Py", self._build_memory_page()),
             ("Configurações", self._build_settings_page()),
@@ -599,6 +637,7 @@ class MainWindow(QMainWindow):
         self.scan_thread.finished.connect(self.scan_thread.deleteLater)
         self.scan_thread.start()
 
+    @Slot(object)
     def library_scan_complete(self, result: object) -> None:
         found, warnings = result
         known = {os.path.normcase(str(entry.get("path", ""))) for entry in self.projects if isinstance(entry, dict)}
@@ -812,9 +851,6 @@ class MainWindow(QMainWindow):
         self.export_button.setObjectName("primary")
         self.export_button.clicked.connect(self.start_export)
         layout.addWidget(self.export_button, alignment=Qt.AlignLeft)
-        auto_button = QPushButton("Exportar + traduzir + importar automaticamente")
-        auto_button.clicked.connect(self.start_automatic_flow)
-        layout.addWidget(auto_button, alignment=Qt.AlignLeft)
         self.export_status = QLabel("O TXT será salvo no workspace da engine.")
         self.export_status.setObjectName("muted")
         self.export_status.setWordWrap(True)
@@ -828,18 +864,6 @@ class MainWindow(QMainWindow):
         self.open_export_folder_button.setEnabled(False)
         self.open_export_folder_button.clicked.connect(self.open_export_folder)
         layout.addWidget(self.open_export_folder_button, alignment=Qt.AlignLeft)
-        translation_row = QHBoxLayout()
-        self.ollama_model = QLineEdit(str(self.settings.value("ollama/model", DEFAULT_MODEL)))
-        self.ollama_model.setPlaceholderText("Modelo Ollama")
-        translation_row.addWidget(self.ollama_model, 1)
-        self.translate_button = QPushButton("Traduzir com Ollama")
-        self.translate_button.clicked.connect(self.start_local_translation)
-        translation_row.addWidget(self.translate_button)
-        self.cancel_translate_button = QPushButton("Cancelar tradução")
-        self.cancel_translate_button.setEnabled(False)
-        self.cancel_translate_button.clicked.connect(self.cancel_local_translation)
-        translation_row.addWidget(self.cancel_translate_button)
-        layout.addLayout(translation_row)
         split_row = QHBoxLayout()
         split_row.addWidget(QLabel("Partes:"))
         self.parts_count = QSpinBox()
@@ -856,6 +880,67 @@ class MainWindow(QMainWindow):
         layout.addLayout(split_row)
         self.keep_parts_check = QCheckBox("Manter partes após juntar")
         layout.addWidget(self.keep_parts_check)
+        go_translate = QPushButton("Continuar para tradução automática")
+        go_translate.clicked.connect(lambda: self.show_page(PAGE_TRANSLATE))
+        layout.addWidget(go_translate, alignment=Qt.AlignLeft)
+        layout.addStretch()
+        return page
+
+    def _build_translation_page(self) -> QWidget:
+        page, layout = self._page_shell("Tradução automática", "Traduza o TXT exportado usando o serviço escolhido.")
+        self.translation_summary = QLabel("Exporte um projeto antes de traduzir.")
+        self.translation_summary.setWordWrap(True)
+        self.translation_summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.translation_summary)
+        layout.addWidget(QLabel("Serviço de tradução"))
+        self.translation_provider = QComboBox()
+        self.translation_provider.addItem("Ollama (local)", "ollama")
+        self.translation_provider.addItem("Google não oficial (experimental)", "google-unofficial")
+        saved_provider = str(self.settings.value("translation/provider", "ollama"))
+        self.translation_provider.setCurrentIndex(max(0, self.translation_provider.findData(saved_provider)))
+        layout.addWidget(self.translation_provider)
+        self.provider_details = QStackedWidget()
+        ollama_panel = QWidget()
+        ollama_layout = QVBoxLayout(ollama_panel)
+        ollama_layout.setContentsMargins(0, 0, 0, 0)
+        ollama_layout.addWidget(QLabel("Modelo Ollama"))
+        self.ollama_model = QLineEdit(str(self.settings.value("ollama/model", DEFAULT_MODEL)))
+        self.ollama_model.setPlaceholderText("Modelo Ollama")
+        ollama_layout.addWidget(self.ollama_model)
+        local_hint = QLabel("A tradução é processada localmente; o Ollama e o modelo precisam estar disponíveis.")
+        local_hint.setObjectName("muted")
+        local_hint.setWordWrap(True)
+        ollama_layout.addWidget(local_hint)
+        self.provider_details.addWidget(ollama_panel)
+        online_hint = QLabel("Experimental e somente Ren'Py. As falas são enviadas pela internet; o serviço pode impor limites ou deixar de funcionar.")
+        online_hint.setObjectName("muted")
+        online_hint.setWordWrap(True)
+        self.provider_details.addWidget(online_hint)
+        layout.addWidget(self.provider_details)
+        self.translation_provider.currentIndexChanged.connect(self.update_translation_provider)
+        self.update_translation_provider()
+        actions = QHBoxLayout()
+        self.translate_button = QPushButton("Traduzir TXT exportado")
+        self.translate_button.setObjectName("primary")
+        self.translate_button.clicked.connect(self.start_local_translation)
+        actions.addWidget(self.translate_button)
+        self.cancel_translate_button = QPushButton("Cancelar tradução")
+        self.cancel_translate_button.setEnabled(False)
+        self.cancel_translate_button.clicked.connect(self.cancel_local_translation)
+        actions.addWidget(self.cancel_translate_button)
+        actions.addStretch()
+        layout.addLayout(actions)
+        auto_button = QPushButton("Exportar + traduzir + importar automaticamente")
+        auto_button.clicked.connect(self.start_automatic_flow)
+        layout.addWidget(auto_button, alignment=Qt.AlignLeft)
+        self.translation_status = QLabel("")
+        self.translation_status.setObjectName("muted")
+        self.translation_status.setWordWrap(True)
+        self.translation_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.translation_status)
+        go_import = QPushButton("Continuar para importação")
+        go_import.clicked.connect(lambda: self.show_page(PAGE_IMPORT))
+        layout.addWidget(go_import, alignment=Qt.AlignLeft)
         layout.addStretch()
         return page
 
@@ -912,6 +997,12 @@ class MainWindow(QMainWindow):
             self.settings.setValue(f"renpy/excluded_folders/{_memory_game_key(project)}", json.dumps(sorted(selected), ensure_ascii=False))
             self.update_renpy_folder_filter_status()
 
+    def update_translation_provider(self, *_args: object) -> None:
+        provider = self.translation_provider.currentData()
+        self.settings.setValue("translation/provider", provider)
+        self.ollama_model.setEnabled(provider == "ollama")
+        self.provider_details.setCurrentIndex(0 if provider == "ollama" else 1)
+
     def start_local_translation(self) -> None:
         if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None or self.lint_process is not None:
             QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar.")
@@ -919,22 +1010,42 @@ class MainWindow(QMainWindow):
         if not self.generated_path or not self.generated_path.is_file():
             QMessageBox.warning(self, "Tradução local", "Exporte os textos antes de iniciar a tradução local.")
             return
+        provider = self.translation_provider.currentData()
         model = self.ollama_model.text().strip()
-        if not model:
+        if provider == "ollama" and not model:
             QMessageBox.warning(self, "Tradução local", "Informe o nome do modelo Ollama.")
             return
-        self.settings.setValue("ollama/model", model)
+        if provider == "google-unofficial":
+            if self.export_engine != "renpy":
+                self.automatic_flow = False
+                QMessageBox.warning(self, "Tradução experimental", "O Google não oficial está disponível apenas para exportações Ren'Py.")
+                return
+            warning = ("As falas serão enviadas pela internet ao Google por um serviço não oficial, sem garantia de funcionamento ou ausência de limites. "
+                       "Não envie conteúdo que você não queira compartilhar. Erros podem exigir revisão manual.\n\nContinuar?")
+            if QMessageBox.question(self, "Google não oficial", warning, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                self.automatic_flow = False
+                return
+            destination = output_path_for(self.generated_path)
+            if destination.exists() and QMessageBox.question(self, "TXT existente", f"Uma tradução já existe em:\n{destination}\n\nSubstituí-la somente após a nova tradução terminar?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                self.automatic_flow = False
+                return
+        else:
+            self.settings.setValue("ollama/model", model)
+        self._launch_translation(provider, model)
+
+    def _launch_translation(self, provider: str, model: str) -> None:
         self.translation_cancel.clear()
         self.translate_button.setEnabled(False)
         self.export_button.setEnabled(False)
+        self.translation_provider.setEnabled(False)
         self.cancel_translate_button.setEnabled(True)
-        self.export_status.setText("Traduzindo com Ollama...")
+        self.translation_status.setText("Traduzindo. Aguarde...")
         self.translation_thread = QThread(self)
-        self.translation_worker = LocalTranslationWorker(self.generated_path, model, self.translation_cancel)
+        self.translation_worker = UnofficialTranslationWorker(self.generated_path, self.translation_cancel) if provider == "google-unofficial" else LocalTranslationWorker(self.generated_path, model, self.translation_cancel)
         self.translation_worker.moveToThread(self.translation_thread)
         self.translation_thread.started.connect(self.translation_worker.run)
-        self.translation_worker.progress.connect(lambda done, total: self.export_status.setText(f"Traduzindo: {done}/{total} linhas"))
-        self.translation_worker.finished.connect(self.local_translation_complete)
+        self.translation_worker.progress.connect(self.update_translation_progress, Qt.QueuedConnection)
+        self.translation_worker.finished.connect(self.local_translation_complete, Qt.QueuedConnection)
         self.translation_worker.finished.connect(self.translation_thread.quit)
         self.translation_worker.finished.connect(self.translation_worker.deleteLater)
         self.translation_thread.finished.connect(lambda: setattr(self, "translation_thread", None))
@@ -943,22 +1054,58 @@ class MainWindow(QMainWindow):
 
     def cancel_local_translation(self) -> None:
         self.translation_cancel.set()
-        self.export_status.setText("Cancelamento solicitado. Aguarde o bloco atual terminar.")
+        self.translation_status.setText("Cancelamento solicitado. Aguarde o bloco atual terminar.")
 
+    @Slot(int, int)
+    def update_translation_progress(self, done: int, total: int) -> None:
+        self.translation_status.setText(f"Traduzindo: {done}/{total} linhas")
+
+    @Slot(object)
     def local_translation_complete(self, result: object) -> None:
         self.translate_button.setEnabled(True)
         self.export_button.setEnabled(True)
+        self.translation_provider.setEnabled(True)
         self.cancel_translate_button.setEnabled(False)
-        self.export_status.setText("\n".join([result.message, *result.warnings]))
+        self.translation_status.setText("\n".join([result.message, *result.warnings]))
         if result.success and result.generated_files:
             self.translated_input.setText(result.generated_files[0])
             if self.automatic_flow:
                 self.translation_thread.finished.connect(lambda: QTimer.singleShot(0, self.start_import))
             else:
-                QMessageBox.information(self, "Tradução local", "Tradução concluída. O TXT traduzido foi selecionado na tela Importar.")
+                QMessageBox.information(self, "Tradução", result.message + "\n\nO TXT traduzido foi selecionado na tela Importar.")
         elif not result.success:
+            if result.report and result.report.get("kind") == "checkpoint_conflict" and self.generated_path:
+                source = self.generated_path
+                expected = output_path_for(source).with_suffix(output_path_for(source).suffix + ".checkpoint.json")
+                if Path(str(result.report.get("checkpoint", ""))) == expected:
+                    answer = QMessageBox.question(
+                        self, "Progresso de outra tradução",
+                        f"{result.message}\n\nApagar somente esse progresso e começar a tradução do TXT atual? "
+                        "O progresso antigo será perdido; o TXT original e traduções concluídas serão mantidos.",
+                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                    )
+                    if answer == QMessageBox.Yes:
+                        try:
+                            expected.unlink(missing_ok=True)
+                        except OSError as exc:
+                            self.automatic_flow = False
+                            QMessageBox.warning(self, "Não foi possível apagar o progresso", str(exc))
+                            return
+                        self.translation_status.setText("Progresso antigo apagado. Reiniciando a tradução...")
+                        def restart_when_ready() -> None:
+                            if self.translation_thread is not None:
+                                QTimer.singleShot(100, restart_when_ready)
+                            elif self.generated_path == source and source.is_file():
+                                self._launch_translation("google-unofficial", "")
+                            else:
+                                self.automatic_flow = False
+                                self.translation_status.setText("O TXT selecionado mudou; inicie a tradução novamente.")
+                        QTimer.singleShot(0, restart_when_ready)
+                        return
+                    self.automatic_flow = False
+                    return
             self.automatic_flow = False
-            QMessageBox.warning(self, "Tradução local", result.message)
+            QMessageBox.warning(self, "Tradução", result.message)
 
     def split_export(self) -> None:
         if not self.generated_path or not self.generated_path.is_file():
@@ -1284,6 +1431,7 @@ class MainWindow(QMainWindow):
         self.import_thread.finished.connect(self.import_thread.deleteLater)
         self.import_thread.start()
 
+    @Slot(object)
     def import_complete(self, result: object) -> None:
         self.import_button.setEnabled(True)
         self.export_button.setEnabled(True)
@@ -1523,7 +1671,7 @@ class MainWindow(QMainWindow):
         folder = self.unren_path.text().strip()
         if not folder or not (Path(folder) / "UnRen-forall.bat").is_file():
             QMessageBox.information(self, "Configuração do UnRen", "Configure uma pasta válida do UnRen em Configurações.")
-            self.show_page(5)
+            self.show_page(PAGE_SETTINGS)
             return
         self.settings.setValue("renpy/unren_folder", folder)
         try:
@@ -1543,7 +1691,7 @@ class MainWindow(QMainWindow):
         folder = self.launchers_path.text().strip()
         if not folder or not Path(folder).is_dir():
             QMessageBox.information(self, "Configuração dos launchers", "Configure a pasta dos SDKs Ren'Py em Configurações.")
-            self.show_page(5)
+            self.show_page(PAGE_SETTINGS)
             return
         self.settings.setValue("renpy/launchers_root", folder)
         launcher = selecionar_launcher_compativel(version, listar_launchers(folder))
@@ -1582,7 +1730,7 @@ class MainWindow(QMainWindow):
         if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None or self.lint_process is not None:
             QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar.")
             return
-        if QMessageBox.question(self, "Fluxo automático", "Exportar, traduzir com Ollama e importar no jogo? A pré-validação será exibida se houver alertas.", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+        if QMessageBox.question(self, "Fluxo automático", "Exportar, traduzir com o serviço selecionado e importar no jogo? A pré-validação será exibida se houver alertas.", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         self.automatic_flow = True
         self.start_export()
@@ -1623,6 +1771,7 @@ class MainWindow(QMainWindow):
         self.open_export_folder_button.setEnabled(False)
         self.generated_path = None
         self.export_status.setText("Exportando textos. Aguarde...")
+        self.translation_status.setText("Exportando textos. Aguarde...")
         self.export_thread = QThread(self)
         excluded = self.renpy_excluded_folders(project) if self.export_engine == "renpy" else []
         self.export_worker = ExportWorker(self.export_engine, project, self.reuse_check.isChecked(), self.export_language, bool(identity_conflict), excluded)
@@ -1635,17 +1784,21 @@ class MainWindow(QMainWindow):
         self.export_thread.finished.connect(self.export_thread.deleteLater)
         self.export_thread.start()
 
+    @Slot(object)
     def export_complete(self, result: object) -> None:
         self.export_button.setEnabled(True)
         if not result.success:
             self.automatic_flow = False
             self.export_status.setText(result.message)
+            self.translation_status.setText(result.message)
             QMessageBox.warning(self, "Exportação", result.message)
             return
         self.generated_path = engine_workspace_dir(self.export_engine, preview_workspace_root()) / translation_filename_for_engine(self.export_engine)
         self.export_project = self.pending_export_project
         self.translated_input.setText(str(self.generated_path))
+        self.translation_summary.setText(f"Projeto exportado: {self.export_project}\nTXT: {self.generated_path}")
         self.export_status.setText("\n".join([result.message, *result.warnings, f"TXT: {self.generated_path}"]))
+        self.translation_status.setText(f"TXT exportado: {self.generated_path}")
         self.open_export_button.setEnabled(self.generated_path.is_file())
         self.open_export_folder_button.setEnabled(self.generated_path.is_file())
         if self.export_engine == "renpy" and result.report:
@@ -1768,9 +1921,11 @@ class MainWindow(QMainWindow):
         for item, button in enumerate(self.nav_buttons):
             button.setChecked(item == index)
         self.breadcrumb.setText(self.nav_buttons[index].text().upper())
-        if index == 2:
+        if index == PAGE_EXPORT:
             self.project_summary.setText(f"Engine: {self.engine_combo.currentText()}\nProjeto: {self.project_input.text() or '(não selecionado)'}")
-        if index == 3:
+        if index == PAGE_TRANSLATE:
+            self.translation_summary.setText(f"Projeto exportado: {self.export_project or '(nenhum)'}\nTXT: {self.generated_path or '(não exportado)'}")
+        if index == PAGE_IMPORT:
             self.import_summary.setText(f"Projeto exportado: {self.export_project or '(nenhum)'}")
 
     def apply_theme(self, theme: str) -> None:

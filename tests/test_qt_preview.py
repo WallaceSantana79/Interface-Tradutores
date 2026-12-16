@@ -11,8 +11,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
     from PySide6.QtCore import QEventLoop, QMimeData, QPoint, QPointF, QSettings, QThread, Qt, QTimer, QUrl
-    from PySide6.QtGui import QDragEnterEvent, QDropEvent
-    from PySide6.QtWidgets import QApplication, QMessageBox
+    from PySide6.QtGui import QDragEnterEvent, QDropEvent, QWheelEvent
+    from PySide6.QtWidgets import QApplication, QAbstractItemView, QMessageBox
     from qt_preview import MainWindow, scan_game_folders
 except ImportError:
     QApplication = None
@@ -20,6 +20,148 @@ except ImportError:
 
 @unittest.skipIf(QApplication is None, "PySide6 não instalado")
 class PreviewExportTests(unittest.TestCase):
+    def test_restore_export_and_merge_pending_without_writing_to_game(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            root = Path(tmp)
+            settings = QSettings(str(root / "settings.ini"), QSettings.IniFormat)
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp, "INTERFACE_TRADUTORES_MEMORY_DIR": tmp}), patch("qt_preview.QSettings", return_value=settings):
+                from qt_preview import preview_workspace_root
+                from translator_core.orchestrator import engine_workspace_dir
+                from translator_core.renpy_core import exportar_renpy, importar_renpy
+                from translator_core.unofficial_translate import output_path_for, UnofficialTranslateConfig, translate_renpy_unofficial
+                from urllib.error import HTTPError
+
+                project = root / "Jogo Ficticio"
+                script = project / "game" / "tl" / "portuguese" / "script.rpy"
+                script.parent.mkdir(parents=True)
+                script.write_text(
+                    'translate portuguese scene_1:\n    # "Hello [player]."\n    "Hello [player]."\n\n'
+                    'translate portuguese scene_2:\n    # "Goodbye."\n    "Goodbye."\n',
+                    encoding="utf-8",
+                )
+                original = script.read_bytes()
+                workspace = engine_workspace_dir("renpy", preview_workspace_root())
+                exported = exportar_renpy(project, workspace)
+                self.assertTrue(exported.success, exported.message)
+                source = workspace / "all_translations.txt"
+                window = MainWindow()
+                window.export_project = str(project)
+                window.export_language = "portuguese"
+                scope = window._translation_scope()
+                settings.setValue("translation/last_renpy_export", scope)
+                with patch("translator_core.unofficial_translate._request_translation", side_effect=["Olá [PLACEHOLDER_0].", HTTPError("url", 429, "limit", {}, None)]):
+                    stopped = translate_renpy_unofficial(UnofficialTranslateConfig(source, max_workers=1, batch_size=1, source_scope=scope))
+                self.assertFalse(stopped.success)
+                window.close()
+                window = MainWindow()
+                try:
+                    self.assertTrue(window.restore_translation_button.isEnabled())
+                    window.restore_translation_export()
+                    self.assertEqual(window.project_input.text(), str(project))
+                    self.assertTrue(window.export_pending_button.isEnabled())
+                    with patch("qt_preview.QMessageBox.information"):
+                        window.export_translation_pending()
+                    pending, = workspace.glob("all_translations.pendencias-*.txt")
+                    translated = root / "pendencias.pt.txt"
+                    translated.write_text(pending.read_text(encoding="utf-8-sig").replace("Goodbye.", "Adeus."), encoding="utf-8-sig")
+                    with patch("qt_preview.QMessageBox.information"), patch("qt_preview.QFileDialog.getOpenFileName", return_value=(str(translated), "")), patch.object(window, "start_import") as start_import:
+                        window.import_translation_pending()
+                    output = output_path_for(source)
+                    start_import.assert_not_called()
+                    self.assertEqual(window.translated_input.text(), str(output))
+                    self.assertFalse(window.import_pending_button.isEnabled())
+                    self.assertEqual(script.read_bytes(), original)
+                    result = importar_renpy(project, workspace, output)
+                    self.assertTrue(result.success, result.message)
+                    contents = script.read_text(encoding="utf-8-sig")
+                    self.assertIn('"Olá [player]."', contents)
+                    self.assertIn('"Adeus."', contents)
+                finally:
+                    window.close()
+                    app.processEvents()
+
+    def test_saved_mobile_option_migrates_without_touching_checkpoints(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp, "INTERFACE_TRADUTORES_MEMORY_DIR": tmp}), patch("qt_preview.QSettings", side_effect=lambda *_: QSettings(str(Path(tmp) / "settings.ini"), QSettings.IniFormat)):
+                from translator_core.unofficial_translate import output_path_for
+                settings = QSettings(str(Path(tmp) / "settings.ini"), QSettings.IniFormat)
+                settings.setValue("translation/provider", "google-mobile")
+                settings.sync()
+                source = Path(tmp) / "all_translations.txt"
+                source.write_text("=== ARQUIVO_000 ===\nHello\n", encoding="utf-8")
+                checkpoints = {
+                    output_path_for(source).with_suffix(".txt.checkpoint.json"): "progresso padrao",
+                    source.with_name("all_translations.google_mobile_ptbr.txt.checkpoint.json"): "progresso movel",
+                }
+                for checkpoint, contents in checkpoints.items():
+                    checkpoint.write_text(contents, encoding="utf-8")
+                window = MainWindow()
+                self.assertEqual(window.translation_provider.findData("google-mobile"), -1)
+                self.assertEqual(window.translation_provider.currentData(), "google-unofficial")
+                self.assertEqual(window.settings.value("translation/provider"), "google-unofficial")
+                window.generated_path = source
+                window.export_engine = "renpy"
+                with patch("qt_preview.QMessageBox.question", return_value=QMessageBox.Yes), patch.object(window, "_launch_translation") as launch:
+                    window.start_local_translation()
+                launch.assert_called_once_with("google-unofficial", window.ollama_model.text().strip())
+                for checkpoint, contents in checkpoints.items():
+                    self.assertEqual(checkpoint.read_text(encoding="utf-8"), contents)
+                window.close()
+                app.processEvents()
+
+    def test_google_economical_mode_is_saved_and_configures_worker(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            settings = str(Path(tmp) / "settings.ini")
+            with patch.dict(os.environ, {"INTERFACE_TRADUTORES_MEMORY_DIR": tmp}), patch("qt_preview.QSettings", side_effect=lambda *_: QSettings(settings, QSettings.IniFormat)):
+                from qt_preview import UnofficialTranslationWorker
+                from translator_core.models import JobResult
+                window = MainWindow()
+                window.translation_provider.setCurrentIndex(window.translation_provider.findData("google-unofficial"))
+                window.google_economy_check.setChecked(True)
+                window.settings.sync()
+                window.close()
+                other = MainWindow()
+                self.assertTrue(other.google_economy_check.isChecked())
+                worker = UnofficialTranslationWorker(Path(tmp) / "example.txt", threading.Event(), economical=True)
+                with patch("qt_preview.translate_renpy_unofficial", return_value=JobResult(True, "ok")) as translate:
+                    worker.run()
+                config = translate.call_args.args[0]
+                self.assertEqual(config.max_workers, 1)
+                self.assertEqual(config.minimum_request_interval, 1.0)
+                other.close()
+                app.processEvents()
+
+    def test_library_scroll_is_gradual_in_grid_and_list(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            with patch.dict(os.environ, {"INTERFACE_TRADUTORES_MEMORY_DIR": tmp}), patch("qt_preview.QSettings", side_effect=lambda *_: QSettings(str(Path(tmp) / "settings.ini"), QSettings.IniFormat)):
+                window = MainWindow()
+                window.resize(1050, 650)
+                window.library.addItems([f"Jogo {index}" for index in range(100)])
+                window.show()
+                for grid in (True, False):
+                    window.set_library_view(grid)
+                    window.library.doItemsLayout()
+                    app.processEvents()
+                    scrollbar = window.library.verticalScrollBar()
+                    self.assertEqual(window.library.verticalScrollMode(), QAbstractItemView.ScrollPerPixel)
+                    self.assertEqual(scrollbar.singleStep(), 24)
+                    self.assertGreater(scrollbar.maximum(), 400)
+                    scrollbar.setValue(scrollbar.maximum() // 2)
+                    before = scrollbar.value()
+                    position = QPointF(window.library.viewport().rect().center())
+                    wheel = QWheelEvent(position, position, QPoint(), QPoint(0, -120), Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+                    QApplication.sendEvent(window.library.viewport(), wheel)
+                    app.processEvents()
+                    self.assertGreater(scrollbar.value(), before)
+                    self.assertLessEqual(scrollbar.value() - before, 120)
+                    self.assertLess(scrollbar.value(), scrollbar.maximum())
+                window.close()
+                app.processEvents()
+
     def test_translation_progress_updates_on_gui_thread(self) -> None:
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:

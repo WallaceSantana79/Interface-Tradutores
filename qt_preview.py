@@ -53,7 +53,15 @@ from translator_core.renpy_core import (
 from translator_core.orchestrator import exportar, importar, pre_validar_importacao, engine_workspace_dir, translation_filename_for_engine
 from translator_core.text_parts import split_text_file, merge_parts_into_target, MANIFEST_FILENAME
 from translator_core.local_translate import LocalTranslateConfig, translate_document_local, DEFAULT_MODEL
-from translator_core.unofficial_translate import UnofficialTranslateConfig, output_path_for, translate_renpy_unofficial
+from translator_core.unofficial_translate import (
+    GOOGLE_JSON,
+    UnofficialTranslateConfig,
+    checkpoint_path_for,
+    export_pending_renpy,
+    import_pending_renpy,
+    output_path_for,
+    translate_renpy_unofficial,
+)
 from translator_core.user_paths import downloads_directory
 from translator_core.unity_core import detectar_tabelas_idioma_unity, set_unity_selected_table_for_project
 from translator_core.renpy_core import expected_new_counts_from_plan
@@ -207,10 +215,13 @@ class LocalTranslationWorker(QObject):
 class UnofficialTranslationWorker(QObject):
     finished = Signal(object)
     progress = Signal(int, int)
+    paused = Signal(int)
 
-    def __init__(self, source: Path, cancel: threading.Event) -> None:
+    def __init__(self, source: Path, cancel: threading.Event, economical: bool = False, scope: str = "") -> None:
         super().__init__()
         self.source, self.cancel = source, cancel
+        self.economical = economical
+        self.scope = scope
 
     def run(self) -> None:
         last_progress = 0.0
@@ -221,7 +232,12 @@ class UnofficialTranslationWorker(QObject):
                 self.progress.emit(done, total)
                 last_progress = now
         try:
-            result = translate_renpy_unofficial(UnofficialTranslateConfig(self.source, self.cancel, report_progress))
+            result = translate_renpy_unofficial(UnofficialTranslateConfig(
+                self.source, self.cancel, report_progress,
+                max_workers=1 if self.economical else 3,
+                minimum_request_interval=1.0 if self.economical else 0.0,
+                rate_limit_retries=2, pause_callback=self.paused.emit, source_scope=self.scope,
+            ))
         except Exception as exc:
             from translator_core.models import JobResult
             result = JobResult(False, f"Falha na tradução: {exc}")
@@ -615,6 +631,8 @@ class MainWindow(QMainWindow):
         self.library.setGridSize(QSize(226, 180) if grid else QSize())
         self.library.setResizeMode(QListWidget.Adjust)
         self.library.setWordWrap(True)
+        self.library.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.library.verticalScrollBar().setSingleStep(24)
         self.settings.setValue("library/view", "grid" if grid else "list")
 
     def start_library_scan(self) -> None:
@@ -895,8 +913,10 @@ class MainWindow(QMainWindow):
         layout.addWidget(QLabel("Serviço de tradução"))
         self.translation_provider = QComboBox()
         self.translation_provider.addItem("Ollama (local)", "ollama")
-        self.translation_provider.addItem("Google não oficial (experimental)", "google-unofficial")
+        self.translation_provider.addItem("Google não oficial (experimental)", GOOGLE_JSON)
         saved_provider = str(self.settings.value("translation/provider", "ollama"))
+        if saved_provider == "google-mobile":
+            saved_provider = GOOGLE_JSON
         self.translation_provider.setCurrentIndex(max(0, self.translation_provider.findData(saved_provider)))
         layout.addWidget(self.translation_provider)
         self.provider_details = QStackedWidget()
@@ -912,10 +932,19 @@ class MainWindow(QMainWindow):
         local_hint.setWordWrap(True)
         ollama_layout.addWidget(local_hint)
         self.provider_details.addWidget(ollama_panel)
+        online_panel = QWidget()
+        online_layout = QVBoxLayout(online_panel)
+        online_layout.setContentsMargins(0, 0, 0, 0)
         online_hint = QLabel("Experimental e somente Ren'Py. As falas são enviadas pela internet; o serviço pode impor limites ou deixar de funcionar.")
         online_hint.setObjectName("muted")
         online_hint.setWordWrap(True)
-        self.provider_details.addWidget(online_hint)
+        online_layout.addWidget(online_hint)
+        self.google_economy_check = QCheckBox("Ritmo econômico (mais lento; recomendado para jogos grandes)")
+        self.google_economy_check.setChecked(self.settings.value("translation/google_economy", False, type=bool))
+        self.google_economy_check.toggled.connect(lambda checked: self.settings.setValue("translation/google_economy", checked))
+        self.google_economy_check.setToolTip("Usa um lote por vez e aguarda pelo menos um segundo entre requisições. Não garante evitar limites.")
+        online_layout.addWidget(self.google_economy_check)
+        self.provider_details.addWidget(online_panel)
         layout.addWidget(self.provider_details)
         self.translation_provider.currentIndexChanged.connect(self.update_translation_provider)
         self.update_translation_provider()
@@ -938,6 +967,19 @@ class MainWindow(QMainWindow):
         self.translation_status.setWordWrap(True)
         self.translation_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.translation_status)
+        pending_actions = QHBoxLayout()
+        self.restore_translation_button = QPushButton("Abrir exportação salva")
+        self.restore_translation_button.clicked.connect(self.restore_translation_export)
+        pending_actions.addWidget(self.restore_translation_button)
+        self.export_pending_button = QPushButton("Exportar pendências")
+        self.export_pending_button.clicked.connect(self.export_translation_pending)
+        pending_actions.addWidget(self.export_pending_button)
+        self.import_pending_button = QPushButton("Carregar pendências traduzidas")
+        self.import_pending_button.clicked.connect(self.import_translation_pending)
+        pending_actions.addWidget(self.import_pending_button)
+        pending_actions.addStretch()
+        layout.addLayout(pending_actions)
+        self.update_translation_recovery()
         go_import = QPushButton("Continuar para importação")
         go_import.clicked.connect(lambda: self.show_page(PAGE_IMPORT))
         layout.addWidget(go_import, alignment=Qt.AlignLeft)
@@ -1003,6 +1045,83 @@ class MainWindow(QMainWindow):
         self.ollama_model.setEnabled(provider == "ollama")
         self.provider_details.setCurrentIndex(0 if provider == "ollama" else 1)
 
+    def _translation_scope(self) -> str:
+        if not self.export_project:
+            return ""
+        return json.dumps([str(Path(self.export_project).resolve()), self.export_language], ensure_ascii=False)
+
+    def update_translation_recovery(self) -> None:
+        busy = any((self.export_thread, self.import_thread, self.translation_thread, self.lint_process))
+        has_progress = bool(self.generated_path and getattr(self, "export_engine", None) == "renpy"
+                            and checkpoint_path_for(self.generated_path).is_file())
+        self.restore_translation_button.setEnabled(not busy and not self.generated_path and bool(self.settings.value("translation/last_renpy_export")))
+        self.export_pending_button.setEnabled(not busy and has_progress)
+        self.import_pending_button.setEnabled(not busy and has_progress)
+
+    def restore_translation_export(self) -> None:
+        if any((self.export_thread, self.import_thread, self.translation_thread, self.lint_process)) or self.generated_path:
+            return
+        source = engine_workspace_dir("renpy", preview_workspace_root()) / translation_filename_for_engine("renpy")
+        try:
+            project, language = json.loads(str(self.settings.value("translation/last_renpy_export", "[]")))
+            if not isinstance(project, str) or not project or not isinstance(language, str) or not language:
+                raise ValueError
+            if not Path(project).is_dir() or not source.is_file() or not checkpoint_path_for(source).is_file():
+                raise ValueError
+        except (TypeError, ValueError):
+            QMessageBox.warning(self, "Exportação salva", "Não encontrei o projeto, o TXT ou o progresso salvo. Selecione o jogo e exporte novamente.")
+            return
+        self.engine_combo.setCurrentIndex(self.engine_combo.findData("renpy"))
+        self.project_input.setText(project)
+        self.export_engine, self.export_project, self.export_language = "renpy", project, language
+        self.generated_path = source
+        self.translated_input.clear()
+        self.automatic_flow = False
+        self.translation_provider.setCurrentIndex(self.translation_provider.findData(GOOGLE_JSON))
+        self.translation_status.setText("Exportação recuperada. Retome com o Google ou trabalhe só com as falas pendentes.")
+        self.show_page(PAGE_TRANSLATE)
+
+    def _source_for_pending(self) -> Path | None:
+        if any((self.export_thread, self.import_thread, self.translation_thread, self.lint_process)):
+            QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar ou cancele a tradução para gerenciar as pendências.")
+            return None
+        if not self.generated_path or getattr(self, "export_engine", None) != "renpy" or not checkpoint_path_for(self.generated_path).is_file():
+            QMessageBox.warning(self, "Pendências", "Não há progresso do Google salvo para a exportação atual.")
+            return None
+        return self.generated_path
+
+    def export_translation_pending(self) -> None:
+        source = self._source_for_pending()
+        if source is None:
+            return
+        result = export_pending_renpy(source, scope=self._translation_scope())
+        self.translation_status.setText(result.message)
+        if result.success:
+            self.pending_translation_folder = str(source.parent)
+            QMessageBox.information(self, "Pendências exportadas", result.message + "\n\nTraduza esse arquivo e use «Carregar pendências traduzidas». Se gerar outra cópia, use somente a mais recente.")
+        else:
+            QMessageBox.warning(self, "Pendências", result.message)
+
+    def import_translation_pending(self) -> None:
+        source = self._source_for_pending()
+        if source is None:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Selecione o TXT de pendências traduzidas", getattr(self, "pending_translation_folder", str(source.parent)), "Arquivos de texto (*.txt)")
+        if not path:
+            return
+        destination = output_path_for(source)
+        if destination.exists() and QMessageBox.question(self, "TXT existente", f"Substituir {destination.name} somente se as pendências passarem na validação?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        result = import_pending_renpy(source, Path(path), scope=self._translation_scope())
+        self.translation_status.setText(result.message)
+        if result.success:
+            self.automatic_flow = False
+            self.translated_input.setText(result.generated_files[0])
+            QMessageBox.information(self, "TXT preparado", result.message + "\n\nO arquivo já está selecionado na tela Importar.")
+        else:
+            QMessageBox.warning(self, "Pendências", result.message)
+        self.update_translation_recovery()
+
     def start_local_translation(self) -> None:
         if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None or self.lint_process is not None:
             QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar.")
@@ -1015,7 +1134,7 @@ class MainWindow(QMainWindow):
         if provider == "ollama" and not model:
             QMessageBox.warning(self, "Tradução local", "Informe o nome do modelo Ollama.")
             return
-        if provider == "google-unofficial":
+        if provider == GOOGLE_JSON:
             if self.export_engine != "renpy":
                 self.automatic_flow = False
                 QMessageBox.warning(self, "Tradução experimental", "O Google não oficial está disponível apenas para exportações Ren'Py.")
@@ -1034,23 +1153,33 @@ class MainWindow(QMainWindow):
         self._launch_translation(provider, model)
 
     def _launch_translation(self, provider: str, model: str) -> None:
+        self.active_translation_provider = provider
         self.translation_cancel.clear()
         self.translate_button.setEnabled(False)
         self.export_button.setEnabled(False)
         self.translation_provider.setEnabled(False)
+        self.google_economy_check.setEnabled(False)
         self.cancel_translate_button.setEnabled(True)
         self.translation_status.setText("Traduzindo. Aguarde...")
         self.translation_thread = QThread(self)
-        self.translation_worker = UnofficialTranslationWorker(self.generated_path, self.translation_cancel) if provider == "google-unofficial" else LocalTranslationWorker(self.generated_path, model, self.translation_cancel)
+        self.translation_worker = UnofficialTranslationWorker(self.generated_path, self.translation_cancel, self.google_economy_check.isChecked(), self._translation_scope()) if provider == GOOGLE_JSON else LocalTranslationWorker(self.generated_path, model, self.translation_cancel)
         self.translation_worker.moveToThread(self.translation_thread)
         self.translation_thread.started.connect(self.translation_worker.run)
         self.translation_worker.progress.connect(self.update_translation_progress, Qt.QueuedConnection)
+        if provider == GOOGLE_JSON:
+            self.translation_worker.paused.connect(self.update_translation_pause, Qt.QueuedConnection)
         self.translation_worker.finished.connect(self.local_translation_complete, Qt.QueuedConnection)
         self.translation_worker.finished.connect(self.translation_thread.quit)
         self.translation_worker.finished.connect(self.translation_worker.deleteLater)
-        self.translation_thread.finished.connect(lambda: setattr(self, "translation_thread", None))
+        self.translation_thread.finished.connect(self.translation_worker_stopped)
         self.translation_thread.finished.connect(self.translation_thread.deleteLater)
+        self.update_translation_recovery()
         self.translation_thread.start()
+
+    @Slot()
+    def translation_worker_stopped(self) -> None:
+        self.translation_thread = None
+        self.update_translation_recovery()
 
     def cancel_local_translation(self) -> None:
         self.translation_cancel.set()
@@ -1058,13 +1187,24 @@ class MainWindow(QMainWindow):
 
     @Slot(int, int)
     def update_translation_progress(self, done: int, total: int) -> None:
-        self.translation_status.setText(f"Traduzindo: {done}/{total} linhas")
+        if not self.translation_cancel.is_set():
+            unit = "falas" if getattr(self, "active_translation_provider", None) == GOOGLE_JSON else "linhas"
+            self.translation_status.setText(f"Traduzindo: {done}/{total} {unit}")
+
+    @Slot(int)
+    def update_translation_pause(self, seconds: int) -> None:
+        if not self.translation_cancel.is_set():
+            self.translation_status.setText(
+                f"Google pausado por limite (HTTP 429). Retomada em {seconds} s, em ritmo reduzido. "
+                "Cancele se preferir exportar só as falas pendentes."
+            )
 
     @Slot(object)
     def local_translation_complete(self, result: object) -> None:
         self.translate_button.setEnabled(True)
         self.export_button.setEnabled(True)
         self.translation_provider.setEnabled(True)
+        self.google_economy_check.setEnabled(True)
         self.cancel_translate_button.setEnabled(False)
         self.translation_status.setText("\n".join([result.message, *result.warnings]))
         if result.success and result.generated_files:
@@ -1076,7 +1216,8 @@ class MainWindow(QMainWindow):
         elif not result.success:
             if result.report and result.report.get("kind") == "checkpoint_conflict" and self.generated_path:
                 source = self.generated_path
-                expected = output_path_for(source).with_suffix(output_path_for(source).suffix + ".checkpoint.json")
+                destination = output_path_for(source)
+                expected = destination.with_suffix(destination.suffix + ".checkpoint.json")
                 if Path(str(result.report.get("checkpoint", ""))) == expected:
                     answer = QMessageBox.question(
                         self, "Progresso de outra tradução",
@@ -1096,7 +1237,7 @@ class MainWindow(QMainWindow):
                             if self.translation_thread is not None:
                                 QTimer.singleShot(100, restart_when_ready)
                             elif self.generated_path == source and source.is_file():
-                                self._launch_translation("google-unofficial", "")
+                                self._launch_translation(GOOGLE_JSON, "")
                             else:
                                 self.automatic_flow = False
                                 self.translation_status.setText("O TXT selecionado mudou; inicie a tradução novamente.")
@@ -1106,6 +1247,7 @@ class MainWindow(QMainWindow):
                     return
             self.automatic_flow = False
             QMessageBox.warning(self, "Tradução", result.message)
+        self.update_translation_recovery()
 
     def split_export(self) -> None:
         if not self.generated_path or not self.generated_path.is_file():
@@ -1123,6 +1265,9 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Divisão concluída", f"{len(parts)} partes criadas em:\n{folder}")
 
     def join_export(self) -> None:
+        if any((self.export_thread, self.import_thread, self.translation_thread, self.lint_process)):
+            QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar antes de substituir o TXT.")
+            return
         if not self.generated_path:
             QMessageBox.warning(self, "Juntar partes", "Exporte os textos antes de juntar.")
             return
@@ -1770,6 +1915,8 @@ class MainWindow(QMainWindow):
         self.open_export_button.setEnabled(False)
         self.open_export_folder_button.setEnabled(False)
         self.generated_path = None
+        if self.export_engine == "renpy":
+            self.settings.remove("translation/last_renpy_export")
         self.export_status.setText("Exportando textos. Aguarde...")
         self.translation_status.setText("Exportando textos. Aguarde...")
         self.export_thread = QThread(self)
@@ -1780,9 +1927,15 @@ class MainWindow(QMainWindow):
         self.export_worker.finished.connect(self.export_complete)
         self.export_worker.finished.connect(self.export_thread.quit)
         self.export_worker.finished.connect(self.export_worker.deleteLater)
-        self.export_thread.finished.connect(lambda: setattr(self, "export_thread", None))
+        self.export_thread.finished.connect(self.export_worker_stopped)
         self.export_thread.finished.connect(self.export_thread.deleteLater)
+        self.update_translation_recovery()
         self.export_thread.start()
+
+    @Slot()
+    def export_worker_stopped(self) -> None:
+        self.export_thread = None
+        self.update_translation_recovery()
 
     @Slot(object)
     def export_complete(self, result: object) -> None:
@@ -1795,6 +1948,8 @@ class MainWindow(QMainWindow):
             return
         self.generated_path = engine_workspace_dir(self.export_engine, preview_workspace_root()) / translation_filename_for_engine(self.export_engine)
         self.export_project = self.pending_export_project
+        if self.export_engine == "renpy":
+            self.settings.setValue("translation/last_renpy_export", self._translation_scope())
         self.translated_input.setText(str(self.generated_path))
         self.translation_summary.setText(f"Projeto exportado: {self.export_project}\nTXT: {self.generated_path}")
         self.export_status.setText("\n".join([result.message, *result.warnings, f"TXT: {self.generated_path}"]))
@@ -1925,6 +2080,7 @@ class MainWindow(QMainWindow):
             self.project_summary.setText(f"Engine: {self.engine_combo.currentText()}\nProjeto: {self.project_input.text() or '(não selecionado)'}")
         if index == PAGE_TRANSLATE:
             self.translation_summary.setText(f"Projeto exportado: {self.export_project or '(nenhum)'}\nTXT: {self.generated_path or '(não exportado)'}")
+            self.update_translation_recovery()
         if index == PAGE_IMPORT:
             self.import_summary.setText(f"Projeto exportado: {self.export_project or '(nenhum)'}")
 

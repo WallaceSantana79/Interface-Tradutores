@@ -25,12 +25,15 @@ _tcl_dirs = sorted([p for p in _tcl_root.glob("tcl*") if p.is_dir()])
 _tk_dirs = sorted([p for p in _tcl_root.glob("tk*") if p.is_dir()])
 
 
-def _collect_dir_files(src_dir: Path, dest_root: str) -> list[tuple[str, str]]:
+def _collect_dir_files(src_dir: Path, dest_root: str, *, exclude: str = "") -> list[tuple[str, str]]:
     collected: list[tuple[str, str]] = []
     for file_path in src_dir.rglob("*"):
         if not file_path.is_file():
             continue
-        rel_parent = file_path.relative_to(src_dir).parent
+        relative = file_path.relative_to(src_dir)
+        if relative.parts[0] == exclude:
+            continue
+        rel_parent = relative.parent
         dest_dir = str(Path(dest_root) / rel_parent) if str(rel_parent) != "." else dest_root
         collected.append((str(file_path), dest_dir))
     return collected
@@ -43,7 +46,7 @@ if _tk_dirs:
 
 tools_dir = project_root / "FERRAMENTAS - TRADUZIR - RENPY"
 if tools_dir.is_dir():
-    datas += _collect_dir_files(tools_dir, "FERRAMENTAS - TRADUZIR - RENPY")
+    datas += _collect_dir_files(tools_dir, "FERRAMENTAS - TRADUZIR - RENPY", exclude="Ferramentas")
 
 
 a = Analysis(

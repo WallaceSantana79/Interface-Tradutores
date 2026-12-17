@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import hashlib
 import json
 import sys
 import threading
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate,
     QStyle,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QStackedWidget,
     QSpinBox,
@@ -71,7 +73,11 @@ from translator_core.unofficial_translate import (
 from translator_core.user_paths import downloads_directory
 from translator_core.unity_core import detectar_tabelas_idioma_unity, set_unity_selected_table_for_project
 from translator_core.renpy_core import expected_new_counts_from_plan
-from translator_core.renpy_review import list_backups, list_history, record_history, restore_backup, review_translations
+from translator_core.renpy_review import list_backups, list_history, record_history, restore_backup
+from translator_core.renpy_editor import ReviewIssue, load_txt, review_helper_state
+from translator_core.renpy_diagnostics import console_state, lint_invocation, lint_reports_folder, set_console
+from renpy_review_page import ReviewPage, choose_issue
+from translator_core.renpy_mods import MODS, RenpyMod, mod_state, renpy_game_folder, set_mod_enabled
 from translator_core.renpy_prepare import detectar_versao_renpy, detectar_executavel_jogo, abrir_processo_jogo, executar_unren_em_pasta, listar_launchers, selecionar_launcher_compativel, aplicar_force_language
 
 
@@ -85,6 +91,7 @@ PAGE_EXPORT = 2
 PAGE_TRANSLATE = 3
 PAGE_IMPORT = 4
 PAGE_SETTINGS = 6
+PAGE_REVIEW = 7
 CHECKPOINT_PROVIDERS = (GOOGLE_JSON, ARGOS_LOCAL, CHROME_LOCAL)
 
 
@@ -101,6 +108,18 @@ def default_unren_folder() -> Path | None:
             for folder in sorted(tools.glob("UnRen-forall-*"), reverse=True):
                 if (folder / "UnRen-forall.bat").is_file():
                     return folder
+    return None
+
+
+def default_renpy_mods_folder() -> Path | None:
+    roots = [Path.cwd(), Path(__file__).resolve().parent]
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable).resolve()
+        roots = [*exe.parents] + roots
+    for root in roots:
+        folder = root / "FERRAMENTAS - TRADUZIR - RENPY" / "Ferramentas"
+        if folder.is_dir():
+            return folder
     return None
 
 
@@ -384,6 +403,13 @@ def theme_stylesheet(theme: str) -> str:
         QPushButton#primary:disabled {{ background: {colors['surface_alt']}; color: {colors['muted']}; }}
         QPushButton#danger {{ border-color: {colors['accent']}; color: {colors['accent']}; }}
         QPushButton#danger:hover {{ background: {colors['selection']}; }}
+        QPushButton#modToggle {{
+            background: {colors['surface_alt']}; border: 1px solid {colors['border']};
+            border-radius: 16px; padding: 5px 12px; text-align: center; min-width: 105px;
+        }}
+        QPushButton#modToggle:checked {{ background: {colors['accent']}; color: {colors['accent_text']}; }}
+        QPushButton#modToggle:disabled {{ background: {colors['surface_alt']}; color: {colors['muted']}; }}
+        QPushButton#modToggle:hover:enabled, QPushButton#modToggle:focus {{ border-color: {colors['accent']}; }}
         QComboBox, QLineEdit, QSpinBox {{
             background: {colors['surface']}; color: {colors['text']};
             border: 1px solid {colors['border']}; border-radius: 7px; padding: 8px 10px;
@@ -505,12 +531,17 @@ class ProjectDelegate(QStyledItemDelegate):
 
 
 class MainWindow(QMainWindow):
+    lint_changed = Signal(object, str, object)
+
     def __init__(self) -> None:
         super().__init__()
         self.settings = QSettings("InterfaceTradutores", "PySide6Preview")
         self.theme = str(self.settings.value(THEME_KEY, LIGHT_THEME))
         self.memory_rows: list[RenpyTranslationMemoryInfo] = []
         self.nav_buttons: list[QPushButton] = []
+        self.review_acknowledged = {}
+        self.review_txt_versions = {}
+        self.review_import_key = None
         try:
             self.projects = json.loads(str(self.settings.value("library/projects", "[]")))
             if not isinstance(self.projects, list):
@@ -529,6 +560,7 @@ class MainWindow(QMainWindow):
         self.import_thread: QThread | None = None
         self.translation_thread: QThread | None = None
         self.lint_process: QProcess | None = None
+        self.lint_cancelled = False
         self.translation_cancel = threading.Event()
         self.import_after_translation = False
         self.automatic_flow = False
@@ -581,6 +613,7 @@ class MainWindow(QMainWindow):
             ("Importar", self._build_import_page()),
             ("Memórias Ren'Py", self._build_memory_page()),
             ("Configurações", self._build_settings_page()),
+            ("Revisão Ren'Py", self._build_review_page()),
         ]
         for index, (label, page) in enumerate(pages):
             button = QPushButton(label)
@@ -589,6 +622,9 @@ class MainWindow(QMainWindow):
             sidebar_layout.addWidget(button)
             self.nav_buttons.append(button)
             self.stack.addWidget(page)
+        sidebar_layout.insertWidget(sidebar_layout.indexOf(self.nav_buttons[5]), self.nav_buttons[PAGE_REVIEW])
+        self.engine_combo.currentIndexChanged.connect(self.refresh_review_navigation)
+        self.refresh_review_navigation()
         sidebar_layout.addStretch()
         preview_note = QLabel("Ren'Py · RPG Maker · Unity")
         preview_note.setObjectName("muted")
@@ -794,11 +830,12 @@ class MainWindow(QMainWindow):
         if not path.is_dir():
             QMessageBox.warning(self, "Projeto", f"Pasta não encontrada:\n{path}")
             return
+        if not self.show_page(PAGE_PROJECT):
+            return
         self.project_input.setText(str(path))
         index = self.engine_combo.findData(entry.get("engine"))
         if index >= 0:
             self.engine_combo.setCurrentIndex(index)
-        self.show_page(1)
 
     def launch_library_game(self, item: QListWidgetItem) -> None:
         entry = item.data(Qt.UserRole)
@@ -881,10 +918,6 @@ class MainWindow(QMainWindow):
         browse.clicked.connect(self.pick_project)
         row.addWidget(browse)
         layout.addLayout(row)
-        note = QLabel("Ferramentas de preparação, incluindo UnRen e Buzz, continuam disponíveis na versão estável.")
-        note.setObjectName("muted")
-        note.setWordWrap(True)
-        layout.addWidget(note)
         guide = QLabel("Para gerar os arquivos de tradução: abra o launcher Ren'Py, selecione o jogo e use Generate Translations. Informe o mesmo nome configurado neste aplicativo (padrão: portuguese). O launcher criará a pasta em game/tl/.")
         guide.setWordWrap(True)
         layout.addWidget(guide)
@@ -905,6 +938,25 @@ class MainWindow(QMainWindow):
             game_actions.addWidget(button)
         game_actions.addStretch()
         layout.addLayout(game_actions)
+        self.renpy_mods_button = QPushButton("Ferramentas Ren'Py")
+        self.renpy_mods_button.setToolTip("Ativar ou desativar o URM e os desbloqueadores de galeria neste jogo")
+        self.renpy_mods_button.clicked.connect(self.open_renpy_mods)
+        self.renpy_mods_button.setVisible(self.engine_combo.currentData() == "renpy")
+        self.engine_combo.currentIndexChanged.connect(
+            lambda: self.renpy_mods_button.setVisible(self.engine_combo.currentData() == "renpy")
+        )
+        project_tools = QHBoxLayout()
+        project_tools.addWidget(self.renpy_mods_button)
+        self.renpy_diagnostics_button = QPushButton("Diagnóstico Ren'Py")
+        self.renpy_diagnostics_button.setToolTip("Verificar scripts com Lint, ler logs e acessar o console do jogo")
+        self.renpy_diagnostics_button.clicked.connect(self.open_renpy_diagnostics)
+        self.renpy_diagnostics_button.setVisible(self.engine_combo.currentData() == "renpy")
+        self.engine_combo.currentIndexChanged.connect(
+            lambda: self.renpy_diagnostics_button.setVisible(self.engine_combo.currentData() == "renpy")
+        )
+        project_tools.addWidget(self.renpy_diagnostics_button)
+        project_tools.addStretch()
+        layout.addLayout(project_tools)
         go = QPushButton("Continuar para exportação")
         go.setObjectName("primary")
         go.clicked.connect(lambda: self.show_page(2))
@@ -1490,7 +1542,7 @@ class MainWindow(QMainWindow):
         self.backup_manager_button.clicked.connect(self.open_renpy_backups)
         self.history_button = QPushButton("Histórico Ren'Py")
         self.history_button.clicked.connect(self.open_renpy_history)
-        self.lint_button = QPushButton("Verificar projeto com SDK")
+        self.lint_button = QPushButton("Verificar scripts (Lint)")
         self.lint_button.clicked.connect(self.run_renpy_lint)
         self.cancel_lint_button = QPushButton("Cancelar verificação")
         self.cancel_lint_button.setEnabled(False)
@@ -1593,111 +1645,402 @@ class MainWindow(QMainWindow):
         button.clicked.connect(restore_selected)
         dialog.exec()
 
-    def run_renpy_lint(self) -> None:
-        project = self.renpy_project()
+    def run_renpy_lint(self, *, diagnostics: QDialog | None = None, project: Path | None = None) -> None:
+        project = project or self.renpy_project()
         if not project:
             return
         if self.lint_process is not None or self.import_thread is not None or self.export_thread is not None or self.translation_thread is not None:
             QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar antes da verificação.")
             return
+        project = project.resolve()
         version = detectar_versao_renpy(project)
+        if not version:
+            QMessageBox.warning(
+                self, "Lint Ren'Py", "A versão Ren'Py ainda não foi detectada. Em Projeto, use «Abrir jogo para preparação» e tente novamente."
+            )
+            return
         launcher = selecionar_launcher_compativel(version, listar_launchers(self.launchers_path.text().strip()))
         if not launcher:
-            QMessageBox.warning(self, "Verificação SDK", "Não foi encontrado um SDK compatível. Detecte a versão do jogo e configure os SDKs em Configurações.")
+            answer = QMessageBox.question(
+                self, "Lint Ren'Py", f"Não encontrei um SDK da série {'.'.join(version.split('.')[:2])}. "
+                "O Lint precisa de um SDK compatível. Abrir Configurações para selecionar a pasta dos SDKs?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if answer == QMessageBox.Yes and self.show_page(PAGE_SETTINGS) and diagnostics is not None:
+                diagnostics.accept()
             return
-        if QMessageBox.question(self, "Verificação SDK", "O Lint executa código de inicialização do jogo e pode alterar arquivos ou ser demorado. Verifique apenas jogos confiáveis. Ele analisa o projeto atual, não uma cópia antes da importação.\n\nContinuar?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+        if QMessageBox.question(self, "Lint Ren'Py", "O Lint verifica os scripts já instalados no jogo, não o TXT. "
+                                "Ele não corrige os arquivos sozinho e executa a inicialização do jogo; use apenas em jogos confiáveis. "
+                                "Feche o jogo antes de continuar.\n\nExecutar o Lint?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
-        workspace = engine_workspace_dir("renpy", preview_workspace_root())
-        workspace.mkdir(parents=True, exist_ok=True)
         from datetime import datetime
-        report = workspace / f"renpy_lint_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.txt"
+
+        try:
+            folder = lint_reports_folder(self.review_workspace(), project)
+            folder.mkdir(parents=True, exist_ok=True)
+            report = folder / f"renpy_lint_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.txt"
+            program, args = lint_invocation(launcher, project, report)
+        except OSError as exc:
+            QMessageBox.warning(self, "Lint Ren'Py", str(exc))
+            return
         process = QProcess(self)
         self.lint_process = process
+        self.lint_cancelled = False
         self.lint_button.setEnabled(False)
         self.cancel_lint_button.setEnabled(True)
-        self.import_status.setText("Verificando projeto com o SDK. Aguarde...")
-        def finished(code: int, _status: object) -> None:
-            output = bytes(process.readAllStandardOutput()).decode("utf-8", errors="replace") + bytes(process.readAllStandardError()).decode("utf-8", errors="replace")
-            try:
-                if not report.exists():
-                    report.write_text(output or "Nenhum relatório foi produzido pelo SDK.", encoding="utf-8")
-                self.import_status.setText(f"Verificação SDK encerrada (código {code}). Relatório: {report}")
-            except OSError as exc:
-                self.import_status.setText(f"Verificação SDK encerrada (código {code}), mas não foi possível salvar o relatório: {exc}")
+        message = f"Executando Lint com o SDK {launcher.version}…"
+        self.import_status.setText(message)
+        self.lint_changed.emit(project, message, None)
+
+        def complete(message, path=None):
+            self.import_status.setText(message)
             self.lint_button.setEnabled(True)
             self.cancel_lint_button.setEnabled(False)
             self.lint_process = None
             process.deleteLater()
-            QMessageBox.information(self, "Verificação SDK", self.import_status.text())
-            if report.is_file():
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(report)))
+            self.lint_changed.emit(project, message, path)
+            if diagnostics is None:
+                if path and not self.lint_cancelled:
+                    self.show_lint_report(project, path, message)
+                else:
+                    QMessageBox.information(self, "Lint Ren'Py", message)
+
+        def finished(code: int, status: object) -> None:
+            output = bytes(process.readAllStandardOutput()).decode("utf-8", errors="replace") + bytes(process.readAllStandardError()).decode("utf-8", errors="replace")
+            try:
+                if self.lint_cancelled:
+                    report.unlink(missing_ok=True)
+                    complete("Lint cancelado.")
+                    return
+                if not report.exists():
+                    if not output.strip():
+                        complete(f"O SDK encerrou sem gerar relatório (código {code}). Confira o log ou o traceback do jogo.")
+                        return
+                    report.write_text(output, encoding="utf-8")
+                message = ("Lint concluído. Leia o relatório para conferir avisos e erros."
+                           if code == 0 and status != QProcess.CrashExit else f"O SDK encerrou com falha (código {code}). Confira o relatório.")
+                complete(message, report)
+            except OSError as exc:
+                complete(f"Não foi possível ler ou salvar o relatório do Lint: {exc}")
+
         process.finished.connect(finished)
+
         def failed(error: object) -> None:
             if error == QProcess.FailedToStart:
-                self.import_status.setText(f"Erro ao iniciar SDK: {process.errorString()}")
-                self.lint_button.setEnabled(True)
-                self.cancel_lint_button.setEnabled(False)
-                self.lint_process = None
-                process.deleteLater()
-                QMessageBox.warning(self, "Verificação SDK", self.import_status.text())
+                complete(f"Erro ao iniciar SDK: {process.errorString()}")
+
         process.errorOccurred.connect(failed)
         process.setWorkingDirectory(str(launcher.exe_path.parent))
-        process.start(str(launcher.exe_path), [str(project.resolve()), "lint", str(report)])
+        process.start(str(program), args)
 
     def cancel_renpy_lint(self) -> None:
         if self.lint_process is not None:
-            self.lint_process.kill()
+            self.lint_cancelled = True
             self.import_status.setText("Cancelando verificação do SDK...")
+            self.lint_process.kill()
 
-    def confirm_renpy_review(self, project: str, translated: str) -> bool:
+    def show_lint_report(self, project: Path, path: Path, message: str) -> None:
+        self.open_renpy_diagnostics(project=project, initial_file=path, initial_message=message)
+
+    def open_renpy_diagnostics(
+        self, *, project: Path | None = None, initial_file: Path | None = None, initial_message: str = "",
+    ) -> None:
+        project = project or self.renpy_project()
+        if project is None:
+            return
+        project = project.resolve()
+        reports = lint_reports_folder(self.review_workspace(), project)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Diagnóstico Ren'Py")
+        dialog.resize(790, 580)
+        layout = QVBoxLayout(dialog)
+        title = QLabel(f"Diagnóstico · {project.name}")
+        title.setTextFormat(Qt.PlainText)
+        title.setObjectName("pageTitle")
+        layout.addWidget(title)
+        hint = QLabel("O Lint verifica os scripts e gera um relatório com problemas e linhas quando disponíveis. "
+                      "Se o jogo não abre, consulte os erros de script ou o traceback. O console (Shift+O) funciona dentro do jogo aberto.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        actions = QHBoxLayout()
+        lint = QPushButton("Executar Lint")
+        cancel = QPushButton("Cancelar Lint")
+        last = QPushButton("Último Lint")
+        for button in (lint, cancel, last):
+            actions.addWidget(button)
+        actions.addStretch()
+        layout.addLayout(actions)
+        logs = QHBoxLayout()
+        log_button = QPushButton("Log do jogo")
+        traceback_button = QPushButton("Traceback do jogo")
+        errors_button = QPushButton("Erros de script")
+        logs.addWidget(log_button)
+        logs.addWidget(traceback_button)
+        logs.addWidget(errors_button)
+        logs.addStretch()
+        layout.addLayout(logs)
+        status = QLabel(initial_message)
+        status.setTextFormat(Qt.PlainText)
+        status.setWordWrap(True)
+        layout.addWidget(status)
+        file_label = QLabel("Nenhum relatório selecionado.")
+        file_label.setWordWrap(True)
+        file_label.setTextFormat(Qt.PlainText)
+        file_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        file_label.setObjectName("muted")
+        layout.addWidget(file_label)
+        text = QPlainTextEdit()
+        text.setReadOnly(True)
+        text.setPlaceholderText("Selecione um relatório para ler aqui.")
+        layout.addWidget(text, 1)
+        selected = None
+
+        footer = QHBoxLayout()
+        external = QPushButton("Abrir no editor")
+        copy = QPushButton("Copiar relatório")
+        external.setEnabled(False)
+        copy.setEnabled(False)
+        footer.addWidget(external)
+        footer.addWidget(copy)
+        footer.addStretch()
+        close = QPushButton("Fechar")
+        close.clicked.connect(dialog.accept)
+        footer.addWidget(close)
+        layout.addLayout(footer)
+
+        def show_file(path: Path) -> None:
+            nonlocal selected
+            try:
+                resolved = path.resolve(strict=True)
+                if not resolved.is_file() or not resolved.is_relative_to(path.parent.resolve()):
+                    raise ValueError("O relatório não está na pasta esperada.")
+                limit = 512 * 1024
+                with resolved.open("rb") as stream:
+                    content = stream.read(limit + 1)
+                truncated = len(content) > limit
+                text.setPlainText(content[:limit].decode("utf-8-sig", errors="replace"))
+                file_label.setText(str(resolved) + (" (prévia de 512 KiB; abra no editor para ler tudo)" if truncated else ""))
+                selected = resolved
+                external.setEnabled(True)
+                copy.setEnabled(bool(content) and not truncated)
+            except (OSError, ValueError) as exc:
+                selected = None
+                text.clear()
+                file_label.setText("Não foi possível abrir o relatório: " + str(exc))
+                external.setEnabled(False)
+                copy.setEnabled(False)
+
+        def latest_report() -> Path | None:
+            return next((path for path in sorted(reports.glob("renpy_lint_*.txt"), reverse=True)
+                         if path.is_file() and not path.is_symlink()), None)
+
+        def show_latest():
+            path = latest_report()
+            if path:
+                show_file(path)
+
+        def open_selected():
+            if selected is not None and not QDesktopServices.openUrl(QUrl.fromLocalFile(str(selected))):
+                QMessageBox.warning(dialog, "Diagnóstico Ren'Py", "Não foi possível abrir o relatório no editor externo.")
+
+        def refresh_buttons():
+            lint.setEnabled(self.lint_process is None)
+            cancel.setEnabled(self.lint_process is not None)
+            last.setEnabled(latest_report() is not None)
+            log_button.setEnabled((project / "log.txt").is_file())
+            traceback_button.setEnabled((project / "traceback.txt").is_file())
+            errors_button.setEnabled((project / "errors.txt").is_file())
+
+        def lint_update(checked_project, message, report):
+            refresh_buttons()
+            if checked_project == project:
+                status.setText(message)
+                if report is not None:
+                    show_file(report)
+
+        def start_lint():
+            self.run_renpy_lint(diagnostics=dialog, project=project)
+
+        lint.clicked.connect(start_lint)
+        cancel.clicked.connect(self.cancel_renpy_lint)
+        last.clicked.connect(show_latest)
+        log_button.clicked.connect(lambda: show_file(project / "log.txt"))
+        traceback_button.clicked.connect(lambda: show_file(project / "traceback.txt"))
+        errors_button.clicked.connect(lambda: show_file(project / "errors.txt"))
+        external.clicked.connect(open_selected)
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(text.toPlainText()))
+
+        console_row = QHBoxLayout()
+        console = QPushButton()
+        open_game = QPushButton("Abrir jogo")
+        console_row.addWidget(console)
+        console_row.addWidget(open_game)
+        console_row.addStretch()
+        layout.insertLayout(4, console_row)
+        console_hint = QLabel()
+        console_hint.setWordWrap(True)
+        console_hint.setObjectName("muted")
+        layout.insertWidget(5, console_hint)
+
+        def refresh_console():
+            try:
+                state = console_state(project)
+                review_on = review_helper_state(project) == "on"
+            except (OSError, ValueError):
+                state, review_on = "external", False
+            console.setEnabled(state == "on" or (state == "off" and not review_on))
+            console.setText("Desativar console" if state == "on" else "Ativar console (Shift+O)")
+            if review_on:
+                message = "O modo de revisão já permite usar Shift+O. Desativar o auxiliar de console não desliga o modo de revisão."
+            elif state == "on":
+                message = "Auxiliar ativo. Reabra o jogo e pressione Shift+O (letra O). Para sair do console, use Esc."
+            elif state == "external":
+                message = "Auxiliar indisponível: confira se a pasta selecionada é a raiz do jogo ou se já existe um arquivo não gerenciado."
+            else:
+                message = "Se Shift+O já funcionar no jogo, não precisa ativar nada aqui. O auxiliar libera só o console."
+            console_hint.setText(message)
+
+        def toggle_console():
+            if self.review_operations_busy():
+                QMessageBox.warning(dialog, "Console Ren'Py", "Aguarde a operação em andamento.")
+                return
+            try:
+                enabled = console_state(project) == "off"
+                action = "Ativar somente o console, sem ativar o modo desenvolvedor?" if enabled else "Remover o auxiliar de console do app?"
+                if QMessageBox.question(dialog, "Console Ren'Py", "Feche o jogo antes de continuar.\n\n" + action,
+                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+                    set_console(project, enabled)
+                    status.setText("Alteração salva. Reabra o jogo para aplicar.")
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(dialog, "Console Ren'Py", str(exc))
+            finally:
+                refresh_console()
+
+        def launch():
+            if self.review_operations_busy():
+                QMessageBox.warning(dialog, "Abrir jogo", "Aguarde a operação em andamento.")
+                return
+            self.launch_renpy_game(project, dialog)
+
+        console.clicked.connect(toggle_console)
+        open_game.clicked.connect(launch)
+        self.lint_changed.connect(lint_update)
+        refresh_buttons()
+        refresh_console()
+        if initial_file:
+            show_file(initial_file)
         try:
-            findings = review_translations(engine_workspace_dir("renpy", preview_workspace_root()), Path(translated), Path(project))
+            dialog.exec()
+        finally:
+            self.lint_changed.disconnect(lint_update)
+            dialog.deleteLater()
+
+    def _build_review_page(self) -> QWidget:
+        self.review_page = ReviewPage(self)
+        return self.review_page
+
+    def review_workspace(self) -> Path:
+        return engine_workspace_dir("renpy", preview_workspace_root())
+
+    def review_operations_busy(self) -> bool:
+        return any((self.export_thread, self.import_thread, self.translation_thread, self.lint_process))
+
+    def refresh_review_navigation(self) -> None:
+        self.nav_buttons[PAGE_REVIEW].setVisible(self.engine_combo.currentData() == "renpy")
+
+    def review_session_key(self, doc):
+        # The map and original export identify the session; editing the translated
+        # TXT invalidates only acknowledgements for the edited occurrences.
+        workspace = self.review_workspace()
+        paths = [workspace / name for name in ("renpy_mapa_arquivos.json", "renpy_export_plan.json", "all_translations.txt")]
+        fingerprint = tuple(hashlib.sha256(
+            doc.originals.get(path, b"")
+        ).hexdigest() for path in paths if path != doc.txt)
+        key = (doc.project, doc.language, doc.txt, fingerprint)
+        if doc.txt:
+            current = hashlib.sha256(doc.originals[doc.txt]).digest()
+            previous = self.review_txt_versions.get(key)
+            if previous is not None and previous != current:
+                self.review_acknowledged.pop(key, None)
+            self.review_txt_versions[key] = current
+        return key
+
+    def review_seen_for(self, doc):
+        return self.review_acknowledged.setdefault(self.review_session_key(doc), set())
+
+    def note_review_txt_save(self, doc, refreshed, edited):
+        key = self.review_session_key(doc)
+        seen = self.review_acknowledged.get(key, set())
+        seen.difference_update({item for item in seen if len(item) == 4 and item[1] in edited})
+        self.review_txt_versions[key] = hashlib.sha256(refreshed.originals[refreshed.txt]).digest()
+
+    def return_from_review(self):
+        if self.show_page(PAGE_IMPORT):
+            self.start_import()
+
+    def load_review_page(self, txt=False) -> None:
+        project = self.project_input.text().strip()
+        translated = self.translated_input.text().strip() if txt else ""
+        if txt and (not translated or self.export_project != project or getattr(self, "export_engine", None) != "renpy"):
+            self.review_page.load(None)
+            self.review_page.status.setText("Selecione um TXT para a exportação ativa na tela Importar.")
+            return
+        if not project or self.engine_combo.currentData() != "renpy" or not Path(project).is_dir():
+            self.review_page.load(None)
+            return
+        lang = self.export_language if txt else self.language_input.text().strip()
+        self.review_page.load((Path(project).resolve(), lang, self.review_workspace(),
+                               Path(translated).resolve() if txt else None), force=True)
+
+    def change_review_project(self) -> bool:
+        if self.stack.currentIndex() != PAGE_REVIEW:
+            return True
+        return self.show_page(PAGE_PROJECT)
+
+    def confirm_renpy_review(self, project: str, translated: str, file_warnings=()) -> bool:
+        try:
+            language = getattr(self, "export_language", self.language_input.text().strip())
+            doc = load_txt(Path(project), language, self.review_workspace(), Path(translated))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             QMessageBox.warning(self, "Revisão Ren'Py", f"Não foi possível revisar a tradução: {exc}")
             return False
-        if not findings:
-            return True
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Revisão antes da importação")
-        dialog.resize(1050, 550)
-        layout = QVBoxLayout(dialog)
-        hint = QLabel(f"{len(findings)} fala(s) com avisos. São apenas indícios; revise o TXT se necessário. Mostrando até 500 ocorrências.")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-        displayed = findings[:500]
-        table = QTableWidget(len(displayed), 4)
-        table.setHorizontalHeaderLabels(["Arquivo / item", "Aviso", "Original", "Tradução"])
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        for row, finding in enumerate(displayed):
-            values = (f"{finding['file']} / {finding['index']}", "; ".join(finding["reasons"]), finding["source"], finding["translation"])
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(str(value))
-                item.setToolTip(str(value))
-                table.setItem(row, column, item)
-        layout.addWidget(table)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Ok).setText("Continuar importação")
-        buttons.button(QDialogButtonBox.Cancel).setText("Voltar para revisar")
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        return dialog.exec() == QDialog.Accepted
+        file_issues = []
+        for warning in file_warnings:
+            key = str(warning).partition(":")[0].removeprefix("Chave ")
+            file = key if key not in doc.file_by_key else doc.file_by_key[key]
+            file_issues.append(ReviewIssue(file, warning, identity=("file", file, warning)))
+        seen = self.review_seen_for(doc)
+        issues = doc.warnings()
+        pending = [issue for issue in [*file_issues, *issues] if issue.blocking or issue.identity not in seen]
+        if pending:
+            choice = choose_issue(self, doc, pending, seen)
+            if choice is True:
+                seen.update(issue.identity for issue in pending if not issue.blocking)
+            elif choice is not None and self.show_page(PAGE_REVIEW, load_review=False):
+                self.review_page.show_document(doc, issues, focus=choice, warnings_only=True, extra=file_issues)
+                return False
+            else:
+                return False
+        self.review_import_key = self.review_session_key(doc)
+        return True
 
     def open_imported_game(self) -> None:
         if not self.export_project:
             return
-        project = Path(self.export_project)
+        self.launch_renpy_game(Path(self.export_project), self)
+
+    def launch_renpy_game(self, project: Path, parent: QWidget) -> None:
         executable = detectar_executavel_jogo(project)
         if executable is None:
-            selected, _ = QFileDialog.getOpenFileName(self, "Selecione o executável do jogo", str(project))
+            selected, _ = QFileDialog.getOpenFileName(parent, "Selecione o executável do jogo", str(project))
             if not selected:
                 return
             executable = Path(selected)
         try:
             abrir_processo_jogo(executable, project)
         except (OSError, ValueError, RuntimeError) as exc:
-            QMessageBox.warning(self, "Abrir jogo", str(exc))
+            QMessageBox.warning(parent, "Abrir jogo", str(exc))
 
     def pick_translated_txt(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Selecione o TXT traduzido", self.translated_input.text(), "Arquivos de texto (*.txt)")
@@ -1706,6 +2049,7 @@ class MainWindow(QMainWindow):
 
     def start_import(self) -> None:
         self.automatic_flow = False
+        self.review_import_key = None
         if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None or self.lint_process is not None:
             QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar.")
             return
@@ -1725,11 +2069,11 @@ class MainWindow(QMainWindow):
         if not result.success:
             QMessageBox.warning(self, "Pré-validação", result.message)
             return
-        if result.warnings:
+        if result.warnings and self.export_engine != "renpy":
             answer = QMessageBox.warning(self, "Alertas na pré-validação", "\n".join(result.warnings) + "\n\nDeseja continuar?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if answer != QMessageBox.Yes:
                 return
-        if self.export_engine == "renpy" and not self.confirm_renpy_review(project, translated):
+        if self.export_engine == "renpy" and not self.confirm_renpy_review(project, translated, result.warnings):
             return
         self.import_button.setEnabled(False)
         self.export_button.setEnabled(False)
@@ -1751,6 +2095,11 @@ class MainWindow(QMainWindow):
         self.export_button.setEnabled(True)
         self.import_status.setText("\n".join([result.message, *result.warnings]))
         if result.success:
+            if self.review_import_key is not None:
+                self.review_acknowledged.pop(self.review_import_key, None)
+                self.review_txt_versions.pop(self.review_import_key, None)
+                self.review_import_key = None
+            self.review_page.load(None)
             self.import_log_path = result.log_file
             self.open_import_log_button.setEnabled(bool(self.import_log_path and Path(self.import_log_path).is_file()))
             if self.force_language_check.isChecked() and self.export_engine == "renpy":
@@ -1971,6 +2320,126 @@ class MainWindow(QMainWindow):
             return None
         return Path(raw)
 
+    def open_renpy_mods(self) -> None:
+        project = self.renpy_project()
+        if project is None:
+            return
+        project = project.resolve()
+        try:
+            renpy_game_folder(project)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Ferramentas Ren'Py", str(exc))
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Ferramentas Ren'Py")
+        dialog.setMinimumWidth(530)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(14)
+        title = QLabel(project.name)
+        title.setObjectName("pageTitle")
+        title.setTextFormat(Qt.PlainText)
+        layout.addWidget(title)
+        intro = QLabel("Feche o jogo antes de fazer alterações. Para testar a galeria, comece pelo Soft.")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        default = default_renpy_mods_folder()
+        saved = self.settings.value("renpy/mods_folder", "", type=str)
+        tools = Path(saved) if saved else default
+        if tools is not None and not tools.is_dir():
+            tools = default
+        source_label = QLabel()
+        source_label.setObjectName("muted")
+        source_label.setTextFormat(Qt.PlainText)
+        source_label.setWordWrap(True)
+        buttons = {}
+        descriptions = (
+            "Editor de variáveis e saves. Pode alterar o progresso do jogo.",
+            "Desbloqueio de galeria com menor risco de incompatibilidade.",
+            "Alternativa se o Soft não funcionar. Pode impedir o jogo de abrir.",
+        )
+
+        def refresh() -> None:
+            source_label.setText(f"Origem: {tools}" if tools else "Pasta das ferramentas não configurada.")
+            for mod, button in buttons.items():
+                try:
+                    state = mod_state(project, mod)
+                except (OSError, ValueError) as exc:
+                    button.setChecked(False)
+                    button.setText("Indisponível")
+                    button.setToolTip(str(exc))
+                    button.setEnabled(False)
+                    continue
+                available = tools is not None and (tools / mod.source).exists()
+                button.setChecked(state in ("managed", "external"))
+                button.setEnabled(state in ("managed", "missing") or (state == "off" and available))
+                button.setText({
+                    "managed": "Ligado", "external": "Instalado à parte",
+                    "missing": "Limpar registro", "off": "Desligado" if available else "Arquivo ausente",
+                }[state])
+                button.setToolTip("Instalação manual: o app não altera este arquivo." if state == "external" else "")
+
+        def toggle(mod: RenpyMod) -> None:
+            try:
+                enabled = mod_state(project, mod) == "off"
+                if enabled and mod.key == "hard":
+                    answer = QMessageBox.question(
+                        dialog, "Galeria Hard",
+                        "O modo Hard pode quebrar a galeria ou impedir o jogo de abrir. "
+                        "Ele é indicado quando o Soft não funciona. Ativar mesmo assim?",
+                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                    )
+                    if answer != QMessageBox.Yes:
+                        return
+                if enabled and tools is None:
+                    raise ValueError("Selecione a pasta das ferramentas primeiro.")
+                set_mod_enabled(project, tools or project, mod, enabled)
+            except (OSError, ValueError) as exc:
+                QMessageBox.warning(dialog, mod.label, str(exc))
+            finally:
+                refresh()
+
+        def choose_tools() -> None:
+            nonlocal tools
+            chosen = QFileDialog.getExistingDirectory(dialog, "Selecione a pasta Ferramentas", str(tools or ""))
+            if chosen:
+                tools = Path(chosen)
+                self.settings.setValue("renpy/mods_folder", chosen)
+                refresh()
+
+        for mod, description in zip(MODS, descriptions, strict=True):
+            row = QHBoxLayout()
+            labels = QVBoxLayout()
+            labels.setSpacing(3)
+            labels.addWidget(QLabel(mod.label))
+            detail = QLabel(description)
+            detail.setObjectName("muted")
+            detail.setWordWrap(True)
+            labels.addWidget(detail)
+            row.addLayout(labels, 1)
+            button = QPushButton()
+            button.setObjectName("modToggle")
+            button.setAccessibleName(f"Alternar {mod.label}")
+            button.setCheckable(True)
+            button.clicked.connect(lambda _checked, item=mod: toggle(item))
+            row.addWidget(button)
+            buttons[mod] = button
+            layout.addLayout(row)
+        layout.addWidget(source_label)
+        actions = QHBoxLayout()
+        browse = QPushButton("Escolher pasta das ferramentas")
+        browse.clicked.connect(choose_tools)
+        actions.addWidget(browse)
+        actions.addStretch()
+        close = QPushButton("Fechar")
+        close.clicked.connect(dialog.accept)
+        actions.addWidget(close)
+        layout.addLayout(actions)
+        refresh()
+        dialog.exec()
+
     def detect_renpy_version(self) -> None:
         project = self.renpy_project()
         if project is None:
@@ -2016,6 +2485,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Launcher Ren'Py", "Não foi possível abrir o launcher.")
 
     def set_dropped_project(self, path: str) -> None:
+        if not self.change_review_project():
+            return
         self.project_input.setText(path)
         self.remember_project(path, str(self.engine_combo.currentData()))
         self.show_page(1)
@@ -2183,6 +2654,13 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Exportação em andamento", "Aguarde a exportação terminar antes de fechar.")
             event.ignore()
             return
+        if self.review_page.thread is not None:
+            QMessageBox.information(self, "Revisão", "Aguarde a leitura dos arquivos de revisão terminar.")
+            event.ignore()
+            return
+        if not self.review_page.confirm_leave():
+            event.ignore()
+            return
         super().closeEvent(event)
 
     def _build_placeholder_page(self, title: str, message: str) -> QWidget:
@@ -2243,7 +2721,12 @@ class MainWindow(QMainWindow):
         layout.addLayout(buttons)
         return page
 
-    def show_page(self, index: int) -> None:
+    def show_page(self, index: int, *, load_review: bool = True) -> bool:
+        current = self.stack.currentIndex()
+        if current == PAGE_REVIEW and index != PAGE_REVIEW and not self.review_page.confirm_leave():
+            for item, button in enumerate(self.nav_buttons):
+                button.setChecked(item == current)
+            return False
         self.stack.setCurrentIndex(index)
         for item, button in enumerate(self.nav_buttons):
             button.setChecked(item == index)
@@ -2255,6 +2738,9 @@ class MainWindow(QMainWindow):
             self.update_translation_recovery()
         if index == PAGE_IMPORT:
             self.import_summary.setText(f"Projeto exportado: {self.export_project or '(nenhum)'}")
+        if index == PAGE_REVIEW and load_review and current != PAGE_REVIEW:
+            self.load_review_page()
+        return True
 
     def apply_theme(self, theme: str) -> None:
         self.theme = theme if theme in {LIGHT_THEME, DARK_THEME} else LIGHT_THEME

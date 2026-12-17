@@ -20,6 +20,56 @@ except ImportError:
 
 @unittest.skipIf(QApplication is None, "PySide6 não instalado")
 class PreviewExportTests(unittest.TestCase):
+    def test_renpy_diagnostics_button_visibility_and_report_view(self) -> None:
+        from PySide6.QtWidgets import QDialog, QPlainTextEdit, QPushButton
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            root = Path(tmp)
+            project = root / "Projeto"
+            (project / "game").mkdir(parents=True)
+            (project / "renpy").mkdir()
+            report = project / "lint.txt"
+            report.write_text("game/script.rpy:42 - mensagem de teste", encoding="utf-8")
+            settings = QSettings(str(root / "settings.ini"), QSettings.IniFormat)
+            with patch("qt_preview.QSettings", return_value=settings), patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+                window = MainWindow()
+                try:
+                    for engine in ("rpgm", "unity", "renpy"):
+                        window.engine_combo.setCurrentIndex(window.engine_combo.findData(engine))
+                        self.assertEqual(window.renpy_diagnostics_button.isHidden(), engine != "renpy")
+
+                    def inspect(dialog):
+                        text = dialog.findChild(QPlainTextEdit)
+                        self.assertIn("script.rpy:42", text.toPlainText())
+                        self.assertTrue(text.isReadOnly())
+                        button = next(b for b in dialog.findChildren(QPushButton) if b.text().startswith("Ativar console"))
+                        with patch("qt_preview.QMessageBox.question", return_value=QMessageBox.Yes):
+                            button.click()
+                        self.assertEqual(button.text(), "Desativar console")
+                        self.assertTrue((project / "game/zz_interface_tradutores_console.rpy").is_file())
+
+                    with patch.object(QDialog, "exec", inspect):
+                        window.open_renpy_diagnostics(project=project, initial_file=report)
+                finally:
+                    window.close()
+                    app.processEvents()
+
+    def test_mod_button_is_visible_only_for_renpy_projects(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            settings = QSettings(str(Path(tmp) / "settings.ini"), QSettings.IniFormat)
+            with patch("qt_preview.QSettings", return_value=settings):
+                window = MainWindow()
+                try:
+                    window.show_page(1)
+                    for engine in ("unity", "rpgm", "renpy"):
+                        window.engine_combo.setCurrentIndex(window.engine_combo.findData(engine))
+                        self.assertEqual(window.renpy_mods_button.isHidden(), engine != "renpy")
+                finally:
+                    window.close()
+                    app.processEvents()
+
     def test_chrome_mode_is_separate_and_does_not_prompt_to_send_text(self) -> None:
         from translator_core.unofficial_translate import CHROME_LOCAL, checkpoint_path_for
 

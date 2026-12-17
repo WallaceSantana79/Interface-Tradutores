@@ -1,0 +1,706 @@
+from __future__ import annotations
+
+from PySide6.QtCore import (
+    QAbstractTableModel, QModelIndex, QObject, QRegularExpression, QSortFilterProxyModel,
+    QThread, QTimer, Qt, Signal, Slot,
+)
+from PySide6.QtGui import QColor, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QHBoxLayout,
+    QHeaderView, QInputDialog, QLabel, QLineEdit, QListView, QMessageBox, QPlainTextEdit,
+    QPushButton, QSplitter, QTableView, QVBoxLayout, QWidget,
+)
+
+from translator_core.renpy_editor import (
+    ReviewDocument, load_game, load_txt, review_helper_state, row_issues, save_review,
+    set_review_helper, validate_edit,
+)
+
+
+def review_pattern(query: str, regex: bool, case: bool, whole: bool) -> QRegularExpression:
+    escaped = query if regex else QRegularExpression.escape(query)
+    if whole and not regex and escaped:
+        escaped = rf"(?<!\w)(?:{escaped})(?!\w)"
+    flags = QRegularExpression.UseUnicodePropertiesOption
+    if not case:
+        flags |= QRegularExpression.CaseInsensitiveOption
+    return QRegularExpression(escaped, flags)
+
+
+def substitute(pattern: QRegularExpression, text: str, replacement: str, regex: bool) -> str:
+    import re
+
+    # Qt's match offsets are UTF-16 code units, unlike Python string offsets.
+    encoded = text.encode("utf-16-le")
+    pieces = []
+    cursor = 0
+    matches = pattern.globalMatch(text)
+    while matches.hasNext():
+        match = matches.next()
+        start, end = match.capturedStart() * 2, match.capturedEnd() * 2
+        pieces.append(encoded[cursor:start].decode("utf-16-le"))
+
+        def group(token):
+            number = int(token[1])
+            if number > pattern.captureCount():
+                raise ValueError(f"O grupo ${number} não existe na expressão.")
+            return match.captured(number)
+
+        pieces.append(re.sub(r"\$(\d+)", group, replacement) if regex else replacement)
+        cursor = end
+    pieces.append(encoded[cursor:].decode("utf-16-le"))
+    return "".join(pieces)
+
+
+class ReviewRows(QAbstractTableModel):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.doc: ReviewDocument | None = None
+        self.drafts: dict[int, str] = {}
+        self.alerts: set[int] = set()
+
+    def reset_document(self, doc):
+        self.beginResetModel()
+        self.doc = doc
+        self.drafts = {}
+        self.alerts = set()
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() or self.doc is None else len(self.doc.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 4
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return ("Arquivo", "Linha", "Original", "Tradução")[section]
+        return None
+
+    def text(self, index):
+        return self.drafts.get(index, self.doc.rows[index].translation)
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid() or self.doc is None:
+            return None
+        pos = index.row()
+        row = self.doc.rows[pos]
+        if role in (Qt.DisplayRole, Qt.ToolTipRole):
+            number = str(row.line) if row.line is not None else "—"
+            if row.txt_line is not None:
+                number += f" / TXT {row.txt_line}"
+            return (row.file, number, row.source, self.text(pos))[index.column()]
+        if role == Qt.BackgroundRole and pos in self.alerts:
+            return QColor("#ffe3a2")
+        if role == Qt.ForegroundRole and pos in self.alerts:
+            return QColor("#34270c")
+        return None
+
+    def stage(self, changes):
+        for index, text in changes.items():
+            if text == self.doc.rows[index].translation:
+                self.drafts.pop(index, None)
+            else:
+                self.drafts[index] = text
+            self.dataChanged.emit(self.index(index, 0), self.index(index, 3))
+
+
+class ReviewFilter(QSortFilterProxyModel):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.pattern = QRegularExpression()
+        self.filename = ""
+        self.warnings_only = False
+
+    def filterAcceptsRow(self, index, parent):
+        model = self.sourceModel()
+        row = model.doc.rows[index]
+        return ((not self.filename or row.file == self.filename)
+                and (not self.warnings_only or index in model.alerts)
+                and self.pattern.isValid()
+                and (not self.pattern.pattern() or any(self.pattern.match(value).hasMatch()
+                     for value in (row.file, row.source, model.text(index)))))
+
+
+class IssueModel(QAbstractTableModel):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.items = []
+
+    def refresh(self, items, doc, seen):
+        self.beginResetModel()
+        self.items, self.doc, self.seen = items, doc, seen
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.items)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 1
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid() or role not in (Qt.DisplayRole, Qt.ToolTipRole):
+            return None
+        issue = self.items[index.row()]
+        kind = "Bloqueio" if issue.blocking else "Visto" if issue.identity in self.seen else "Aviso"
+        location = issue.file
+        if issue.row is not None:
+            row = self.doc.rows[issue.row]
+            if row.line is not None:
+                location += f":{row.line}"
+            elif row.txt_line is not None:
+                location += f" (TXT:{row.txt_line})"
+        return f"{kind} · {location}\n{issue.reason}"
+
+
+class ReviewLoader(QObject):
+    completed = Signal(object, object)
+
+    def __init__(self, project, language, workspace, txt):
+        super().__init__()
+        self.args = (project, language, workspace, txt)
+
+    @Slot()
+    def run(self):
+        project, language, workspace, txt = self.args
+        try:
+            doc = load_txt(project, language, workspace, txt) if txt else load_game(project, language)
+            self.completed.emit(doc, doc.warnings())
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.completed.emit(None, str(exc))
+
+
+class ReviewPage(QWidget):
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+        self.thread = None
+        self.request = None
+        self.session_issues = []
+        self.saved_issues = []
+        self.issues = []
+        self.seen = set()
+        self.selected_row = None
+        self.loading_editor = False
+        self.model = ReviewRows(self)
+        self.proxy = ReviewFilter(self)
+        self.proxy.setSourceModel(self.model)
+        self.issue_model = IssueModel(self)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 16, 24, 18)
+        top = QHBoxLayout()
+        title = QLabel("Revisão Ren'Py")
+        title.setObjectName("pageTitle")
+        top.addWidget(title)
+        top.addStretch()
+        self.mode = QComboBox()
+        self.mode.addItems(["No jogo", "Antes de importar"])
+        self.mode.currentIndexChanged.connect(self.switch_mode)
+        top.addWidget(self.mode)
+        self.button(top, "Recarregar lista", self.reload)
+        layout.addLayout(top)
+        self.status = QLabel()
+        self.status.setObjectName("muted")
+        self.status.setTextFormat(Qt.PlainText)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+        searchbar = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Buscar no original, tradução ou arquivo")
+        searchbar.addWidget(self.search, 1)
+        self.regex = QCheckBox(".*")
+        self.regex.setToolTip("Expressão regular")
+        self.case = QCheckBox("Aa")
+        self.case.setToolTip("Diferenciar maiúsculas e minúsculas")
+        self.whole = QCheckBox("Palavra inteira")
+        for option in (self.regex, self.case, self.whole):
+            searchbar.addWidget(option)
+            option.toggled.connect(self.update_filter)
+        self.button(searchbar, "Substituir", self.toggle_replace)
+        self.button(searchbar, "Ir à linha", self.go_line)
+        layout.addLayout(searchbar)
+        self.search_timer = QTimer(self, singleShot=True, interval=150)
+        self.search_timer.timeout.connect(self.update_filter)
+        self.search.textChanged.connect(lambda: self.search_timer.start())
+        self.replace_panel = QWidget()
+        band = QHBoxLayout(self.replace_panel)
+        band.setContentsMargins(0, 0, 0, 0)
+        self.replacement = QLineEdit()
+        self.replacement.setPlaceholderText("Substituir por (regex aceita $1)")
+        band.addWidget(self.replacement, 1)
+        self.button(band, "Substituir selecionada", lambda: self.apply_replace(False))
+        self.button(band, "Substituir tudo", lambda: self.apply_replace(True))
+        layout.addWidget(self.replace_panel)
+        self.replace_panel.hide()
+
+        filters = QHBoxLayout()
+        self.files = QComboBox()
+        self.files.addItem("Todos os arquivos", "")
+        self.files.currentIndexChanged.connect(self.update_filter)
+        filters.addWidget(self.files, 1)
+        self.only_warnings = QCheckBox("Só com avisos")
+        self.only_warnings.toggled.connect(self.update_filter)
+        filters.addWidget(self.only_warnings)
+        self.count = QLabel()
+        filters.addWidget(self.count)
+        layout.addLayout(filters)
+        self.regex_error = QLabel()
+        self.regex_error.setWordWrap(True)
+        layout.addWidget(self.regex_error)
+        self.regex_error.hide()
+
+        horizontal = QSplitter()
+        vertical = QSplitter(Qt.Vertical)
+        self.table = QTableView()
+        self.table.setModel(self.proxy)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setWordWrap(False)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Interactive)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        for column in (2, 3):
+            self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.Stretch)
+        self.table.selectionModel().currentChanged.connect(self.selection_changed)
+        vertical.addWidget(self.table)
+        editor = QWidget()
+        edit_layout = QVBoxLayout(editor)
+        edit_layout.setContentsMargins(0, 3, 0, 0)
+        self.location = QLabel("Selecione uma fala.")
+        self.location.setTextFormat(Qt.PlainText)
+        edit_layout.addWidget(self.location)
+        editors = QHBoxLayout()
+        self.original = QPlainTextEdit()
+        self.original.setReadOnly(True)
+        self.translation = QPlainTextEdit()
+        self.translation.setReadOnly(True)
+        self.translation.textChanged.connect(self.stage_editor)
+        for label, widget in (("Original", self.original), ("Tradução", self.translation)):
+            column = QVBoxLayout()
+            column.addWidget(QLabel(label))
+            column.addWidget(widget)
+            editors.addLayout(column)
+        edit_layout.addLayout(editors)
+        vertical.addWidget(editor)
+        vertical.setStretchFactor(0, 3)
+        vertical.setStretchFactor(1, 2)
+        horizontal.addWidget(vertical)
+        panel = QWidget()
+        side = QVBoxLayout(panel)
+        side.setContentsMargins(6, 0, 0, 0)
+        side.addWidget(QLabel("Avisos da revisão"))
+        self.issue_list = QListView()
+        self.issue_list.setModel(self.issue_model)
+        self.issue_list.setWordWrap(True)
+        self.issue_list.clicked.connect(lambda index: self.focus_issue(self.issues[index.row()], False))
+        side.addWidget(self.issue_list)
+        self.button(side, "Marcar como visto", self.mark_one)
+        self.button(side, "Marcar todos como vistos", self.mark_all)
+        horizontal.addWidget(panel)
+        horizontal.setStretchFactor(0, 4)
+        horizontal.setStretchFactor(1, 2)
+        layout.addWidget(horizontal, 1)
+
+        footer = QHBoxLayout()
+        self.save_button = self.button(footer, "Salvar no jogo", self.save)
+        self.save_button.setObjectName("primary")
+        self.save_button.setEnabled(False)
+        self.memory = QCheckBox("Atualizar memória")
+        footer.addWidget(self.memory)
+        self.helper = self.button(footer, "Ativar modo de revisão", self.toggle_helper)
+        footer.addStretch()
+        self.return_button = self.button(footer, "Voltar à importação", self.return_to_import)
+        layout.addLayout(footer)
+        self.issue_timer = QTimer(self, singleShot=True, interval=250)
+        self.issue_timer.timeout.connect(self.refresh_issues)
+        for key, action in (
+            ("Ctrl+F", self.search.setFocus), ("Ctrl+H", self.toggle_replace),
+            ("Ctrl+G", self.go_line), ("F3", lambda: self.next_result(1)), ("Shift+F3", lambda: self.next_result(-1)),
+        ):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(action)
+
+    @staticmethod
+    def button(layout, caption, action):
+        button = QPushButton(caption)
+        button.clicked.connect(action)
+        layout.addWidget(button)
+        return button
+
+    def switch_mode(self, mode):
+        if not self.confirm_leave():
+            was_blocked = self.mode.blockSignals(True)
+            self.mode.setCurrentIndex(int(not mode))
+            self.mode.blockSignals(was_blocked)
+            return
+        self.window.load_review_page(bool(mode))
+
+    def reload(self):
+        if self.confirm_leave():
+            self.window.load_review_page(bool(self.mode.currentIndex()))
+
+    def load(self, args, *, force=False):
+        if args == self.request and not force:
+            return
+        self.request = args
+        self.model.reset_document(None)
+        self.selected_row = None
+        self.selection_changed(QModelIndex())
+        self.issues = []
+        self.issue_model.refresh([], None, set())
+        self.save_button.setEnabled(False)
+        txt = bool(args[3]) if args else self.mode.currentIndex() == 1
+        previous = self.mode.blockSignals(True)
+        self.mode.setCurrentIndex(int(txt))
+        self.mode.blockSignals(previous)
+        self.set_mode_controls(txt)
+        self.status.setText("Carregando falas…" if args else "Selecione um projeto Ren'Py ou um TXT da exportação ativa.")
+        if args and self.thread is None:
+            self.start_load()
+
+    def start_load(self):
+        self.running_request = self.request
+        self.thread = QThread(self)
+        self.worker = ReviewLoader(*self.request)
+        self.worker.moveToThread(self.thread)
+        self.thread.started.connect(self.worker.run)
+        self.worker.completed.connect(self.loaded)
+        self.worker.completed.connect(self.thread.quit)
+        self.worker.completed.connect(self.worker.deleteLater)
+        self.thread.finished.connect(self.load_stopped)
+        self.thread.finished.connect(self.thread.deleteLater)
+        self.thread.start()
+
+    @Slot()
+    def load_stopped(self):
+        self.thread = None
+        if self.request and self.request != self.running_request:
+            self.start_load()
+
+    @Slot(object, object)
+    def loaded(self, doc, issues):
+        if self.request != self.running_request:
+            return
+        if doc is None:
+            self.status.setText(str(issues))
+            return
+        self.show_document(doc, issues)
+
+    def set_mode_controls(self, txt):
+        self.memory.setVisible(not txt)
+        self.helper.setVisible(not txt)
+        self.return_button.setVisible(txt)
+        self.save_button.setText("Salvar no TXT" if txt else "Salvar no jogo")
+
+    def show_document(self, doc, issues=None, *, focus=None, warnings_only=False, extra=()):
+        old = self.model.doc
+        if old is None or (old.project, old.language, old.txt) != (doc.project, doc.language, doc.txt):
+            self.memory.setChecked(False)
+            self.search.clear()
+        self.request = (doc.project, doc.language, self.window.review_workspace(), doc.txt)
+        previous = self.mode.blockSignals(True)
+        self.mode.setCurrentIndex(int(doc.txt is not None))
+        self.mode.blockSignals(previous)
+        self.set_mode_controls(doc.txt is not None)
+        self.session_issues = list(extra)
+        self.saved_issues = doc.warnings() if issues is None else list(issues)
+        self.model.reset_document(doc)
+        self.save_button.setEnabled(False)
+        self.files.blockSignals(True)
+        self.files.clear()
+        self.files.addItem("Todos os arquivos", "")
+        for file in sorted({row.file for row in doc.rows}, key=str.casefold):
+            self.files.addItem(file, file)
+        self.files.blockSignals(False)
+        self.only_warnings.setChecked(warnings_only)
+        self.status.setText(f"{doc.project.name} · {doc.language} · {doc.txt if doc.txt else 'Alterações nos arquivos do jogo'}")
+        self.refresh_issues()
+        self.refresh_helper()
+        if focus is not None:
+            self.focus_issue(focus, True)
+        elif self.proxy.rowCount():
+            self.table.setCurrentIndex(self.proxy.index(0, 0))
+
+    def update_filter(self):
+        modern = hasattr(self.proxy, "endFilterChange")
+        if modern:
+            self.proxy.beginFilterChange()
+        self.whole.setEnabled(not self.regex.isChecked())
+        self.proxy.pattern = review_pattern(self.search.text(), self.regex.isChecked(), self.case.isChecked(), self.whole.isChecked())
+        valid = self.proxy.pattern.isValid()
+        self.regex_error.setVisible(not valid)
+        self.regex_error.setText(self.proxy.pattern.errorString() if not valid else "")
+        self.search.setToolTip("" if valid else self.proxy.pattern.errorString())
+        self.proxy.filename = self.files.currentData() or ""
+        self.proxy.warnings_only = self.only_warnings.isChecked()
+        if modern:
+            self.proxy.endFilterChange(QSortFilterProxyModel.Direction.Rows)
+        else:
+            self.proxy.invalidateFilter()
+        self.count.setText(f"{self.proxy.rowCount()} resultado(s)")
+
+    def selection_changed(self, current, *_):
+        self.loading_editor = True
+        try:
+            original = self.proxy.mapToSource(current)
+            self.selected_row = original.row() if original.isValid() else None
+            row = self.model.doc.rows[self.selected_row] if self.selected_row is not None else None
+            self.original.setPlainText(row.source if row else "")
+            self.translation.setPlainText(self.model.text(self.selected_row) if row else "")
+            self.translation.setReadOnly(not row or row.target is None)
+            self.location.setText(
+                f"{row.file}:{row.line or '—'}" + (f" · TXT:{row.txt_line}" if row.txt_line else "")
+                + (" · somente leitura" if row.target is None else "") if row else "Selecione uma fala."
+            )
+        finally:
+            self.loading_editor = False
+
+    def stage_editor(self):
+        if not self.loading_editor and self.selected_row is not None and not self.translation.isReadOnly():
+            self.model.stage({self.selected_row: self.translation.toPlainText()})
+            self.save_button.setEnabled(bool(self.model.drafts))
+            self.issue_timer.start()
+
+    def refresh_issues(self):
+        doc = self.model.doc
+        if doc is None:
+            return
+        self.seen = self.window.review_seen_for(doc) if doc.txt else set()
+        previous = self.issue_list.currentIndex().row()
+        drafts = self.model.drafts
+        self.issues = [*self.session_issues, *(issue for issue in self.saved_issues if issue.row not in drafts)]
+        for index, text in drafts.items():
+            self.issues.extend(row_issues(doc.rows[index], index, text))
+        self.model.alerts = {issue.row for issue in self.issues if issue.row is not None}
+        self.issue_model.refresh(self.issues, doc, self.seen)
+        if 0 <= previous < len(self.issues):
+            self.issue_list.setCurrentIndex(self.issue_model.index(previous, 0))
+        self.table.viewport().update()
+        self.update_filter()
+
+    def mark_one(self):
+        index = self.issue_list.currentIndex().row()
+        if 0 <= index < len(self.issues) and not self.issues[index].blocking and self.model.doc.txt:
+            self.seen.add(self.issues[index].identity)
+            self.refresh_issues()
+
+    def mark_all(self):
+        unseen = {i.identity for i in self.issues if not i.blocking and i.identity not in self.seen}
+        if self.model.doc and self.model.doc.txt and unseen and QMessageBox.question(
+            self, "Reconhecer avisos", f"Marcar {len(unseen)} aviso(s) não bloqueante(s) como vistos, incluindo os ocultos pelos filtros?"
+        ) == QMessageBox.Yes:
+            self.seen.update(unseen)
+            self.refresh_issues()
+
+    def focus_issue(self, issue, reset_filters):
+        if issue.row is None:
+            if issue.file:
+                self.files.setCurrentIndex(max(0, self.files.findData(issue.file)))
+        else:
+            if reset_filters:
+                self.search.clear()
+                self.files.setCurrentIndex(0)
+                self.update_filter()
+            self.focus_row(issue.row, ask=True)
+        if issue in self.issues:
+            self.issue_list.setCurrentIndex(self.issue_model.index(self.issues.index(issue), 0))
+
+    def focus_row(self, pos, ask=False):
+        index = self.proxy.mapFromSource(self.model.index(pos, 0))
+        if not index.isValid() and ask and QMessageBox.question(self, "Fala oculta", "Limpar filtros para mostrar esta fala?") == QMessageBox.Yes:
+            self.search.clear()
+            self.files.setCurrentIndex(0)
+            self.only_warnings.setChecked(False)
+            self.update_filter()
+            index = self.proxy.mapFromSource(self.model.index(pos, 0))
+        if index.isValid():
+            self.table.setCurrentIndex(index)
+            self.table.scrollTo(index, QAbstractItemView.PositionAtCenter)
+
+    def next_result(self, direction):
+        count = self.proxy.rowCount()
+        if count:
+            index = self.table.currentIndex()
+            self.table.setCurrentIndex(self.proxy.index(((index.row() if index.isValid() else -direction) + direction) % count, 0))
+
+    def go_line(self):
+        if self.model.doc is None:
+            return
+        text, ok = QInputDialog.getText(self, "Ir à linha", "Número, caminho/arquivo.rpy:linha ou txt:linha")
+        if not ok:
+            return
+        name, sep, value = text.strip().rpartition(":")
+        try:
+            number = int(value)
+            if number < 1:
+                raise ValueError
+        except ValueError:
+            QMessageBox.warning(self, "Ir à linha", "Informe uma linha física válida.")
+            return
+        current_file = (self.model.doc.rows[self.selected_row].file if self.selected_row is not None else self.files.currentData())
+        path = name.replace("\\", "/").casefold() if sep else (current_file or "").casefold()
+        found = [i for i, row in enumerate(self.model.doc.rows) if
+                 (row.txt_line == number if path == "txt" else row.line == number and row.file.casefold() == path)]
+        if len(found) != 1:
+            QMessageBox.information(self, "Ir à linha", "Não há uma fala única nessa linha. Informe o caminho relativo exibido na tabela.")
+            return
+        self.focus_row(found[0], ask=True)
+
+    def toggle_replace(self):
+        self.replace_panel.setVisible(self.replace_panel.isHidden())
+        if not self.replace_panel.isHidden():
+            self.replacement.setFocus()
+
+    def apply_replace(self, all_visible):
+        self.update_filter()
+        if self.model.doc is None or not self.search.text() or not self.proxy.pattern.isValid():
+            return
+        numbers = ([self.proxy.mapToSource(self.proxy.index(i, 0)).row() for i in range(self.proxy.rowCount())]
+                   if all_visible else [self.selected_row])
+        changes = {}
+        previews = []
+        for index in numbers:
+            if index is None:
+                continue
+            row = self.model.doc.rows[index]
+            if row.target is None:
+                continue
+            before = self.model.text(index)
+            try:
+                after = substitute(self.proxy.pattern, before, self.replacement.text(), self.regex.isChecked())
+                if after != before:
+                    validate_edit(row, after)
+                    changes[index] = after
+                    if len(previews) < 12:
+                        previews.append(f"{row.file}:{row.line or row.txt_line or '—'}\n{before}\n→ {after}")
+            except ValueError as exc:
+                QMessageBox.warning(self, "Substituição não aplicada", f"{row.file}:{row.line or row.txt_line or '—'}: {exc}")
+                return
+        if not changes:
+            QMessageBox.information(self, "Substituir", "Nenhuma tradução editável corresponde à busca.")
+            return
+        if all_visible:
+            dialog = QMessageBox(QMessageBox.Question, "Prévia da substituição",
+                                 f"Alterar {len(changes)} tradução(ões) no rascunho?", QMessageBox.Yes | QMessageBox.No, self)
+            dialog.setDetailedText("\n\n".join(previews))
+            dialog.setInformativeText("\n\n".join(previews[:2]))
+            dialog.setDefaultButton(QMessageBox.No)
+            if dialog.exec() != QMessageBox.Yes:
+                return
+        self.model.stage(changes)
+        self.selection_changed(self.table.currentIndex())
+        self.save_button.setEnabled(True)
+        self.refresh_issues()
+
+    def save(self):
+        if not self.model.drafts:
+            return True
+        if self.window.review_operations_busy():
+            QMessageBox.warning(self, "Revisão", "Aguarde a operação em andamento antes de salvar.")
+            return False
+        doc = self.model.doc
+        index = self.selected_row
+        try:
+            unique = self.window.review_workspace()
+            drafts = self.model.drafts.copy()
+            notices = save_review(doc, drafts, unique, self.memory.isChecked() and not doc.txt)
+            self.model.drafts.clear()
+            refreshed = load_txt(doc.project, doc.language, unique, doc.txt) if doc.txt else load_game(doc.project, doc.language)
+            if doc.txt:
+                self.window.note_review_txt_save(doc, refreshed, drafts.keys())
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            QMessageBox.warning(self, "Revisão", str(exc))
+            return False
+        self.show_document(refreshed, warnings_only=self.only_warnings.isChecked(), extra=self.session_issues)
+        if index is not None and index < len(refreshed.rows):
+            self.focus_row(index)
+        if self.memory.isChecked() and not doc.txt:
+            self.window.refresh_memory_data()
+        self.status.setText("Salvo no TXT. Nenhum .rpy alterado." if doc.txt else
+                            "Salvo no jogo. Se a linha não atualizar, use Shift+R ou reabra o jogo.")
+        if notices:
+            self.status.setToolTip("\n".join(notices))
+            self.status.setText(self.status.text() + " " + " ".join(notices[1:]))
+        return True
+
+    def confirm_leave(self):
+        if not self.model.drafts:
+            return True
+        answer = QMessageBox.question(
+            self, "Alterações não salvas", "O que fazer com o rascunho da revisão?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel,
+        )
+        if answer == QMessageBox.Save:
+            return self.save()
+        if answer == QMessageBox.Discard:
+            self.model.drafts.clear()
+            self.selection_changed(self.table.currentIndex())
+            self.refresh_issues()
+            self.save_button.setEnabled(False)
+            return True
+        return False
+
+    def return_to_import(self):
+        self.window.return_from_review()
+
+    def refresh_helper(self):
+        state = "external"
+        if self.model.doc and self.model.doc.txt is None:
+            try:
+                state = review_helper_state(self.model.doc.project)
+            except (OSError, ValueError):
+                pass
+        self.helper.setEnabled(state != "external")
+        self.helper.setText("Desativar modo de revisão" if state == "on" else "Ativar modo de revisão")
+        self.helper.setToolTip("Auxiliar indisponível ou instalado fora do app." if state == "external" else
+                               "Abra o jogo e use Shift+R uma vez para iniciar a recarga nativa.")
+
+    def toggle_helper(self):
+        if self.model.doc is None or self.model.doc.txt or self.window.review_operations_busy():
+            return
+        try:
+            project = self.model.doc.project
+            enabled = review_helper_state(project) == "off"
+            message = ("Feche o jogo antes de alterar o modo de revisão. "
+                       + ("Ao reabrir, pressione Shift+R uma vez. Continuar?" if enabled else "Remover o auxiliar gerenciado?"))
+            if QMessageBox.question(self, "Modo de revisão", message, defaultButton=QMessageBox.No) != QMessageBox.Yes:
+                return
+            set_review_helper(project, enabled)
+            self.status.setText("Modo ativo. Reabra o jogo e pressione Shift+R uma vez." if enabled else "Modo desativado. Reabra o jogo.")
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Modo de revisão", str(exc))
+        finally:
+            self.refresh_helper()
+
+
+def choose_issue(parent, doc, issues, seen):
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("Avisos antes de importar")
+    dialog.resize(760, 460)
+    layout = QVBoxLayout(dialog)
+    layout.addWidget(QLabel(f"{len(issues)} aviso(s) pendente(s). Selecione um para abrir no editor."))
+    table = QListView()
+    model = IssueModel(table)
+    model.refresh(issues, doc, seen)
+    table.setModel(model)
+    table.setWordWrap(True)
+    layout.addWidget(table)
+    buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
+    review = buttons.addButton("Revisar ocorrência", QDialogButtonBox.AcceptRole)
+    proceed = buttons.addButton("Aceitar avisos e importar", QDialogButtonBox.ActionRole)
+    proceed.setEnabled(not any(issue.blocking for issue in issues))
+    choice = [None]
+
+    def select(index=None):
+        row = index.row() if index is not None else table.currentIndex().row()
+        choice[0] = issues[row] if row >= 0 else issues[0]
+        dialog.accept()
+
+    review.clicked.connect(lambda: select())
+    table.doubleClicked.connect(select)
+    proceed.clicked.connect(lambda: (choice.__setitem__(0, True), dialog.accept()))
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    return choice[0] if dialog.exec() == QDialog.Accepted else None

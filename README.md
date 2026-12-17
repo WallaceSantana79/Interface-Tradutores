@@ -236,6 +236,22 @@ Na tela **Projeto**, com Ren'Py selecionado, estão disponíveis as ferramentas 
 - `Detectar versão`: tenta encontrar a versão lendo `renpy/version.py`, `renpy/__init__.py` e `log.txt`.
 - `Abrir jogo para preparação`: inicia o jogo para tentar detectar a versão do Ren'Py e solicita o encerramento após a detecção. Se a versão não for detectada em 60 segundos, o jogo continua aberto e deve ser fechado manualmente.
 - `Executar UnRen`: usa a pasta configurada do UnRen, executando o script a partir da própria pasta e passando o projeto como único argumento. No Windows, abre um console separado e mantém a mensagem visível se o script retornar um erro.
+- **Ferramentas Ren'Py**: em **Projeto**, abre os controles do URM, Galeria Soft e Galeria Hard. Feche o jogo antes de alterná-los. O URM instala `game/0x52_URM.rpa`; os modos de galeria instalam apenas a respectiva subpasta em `game/_mods`. Soft e Hard não podem ficar ligados juntos. Comece pelo Soft: o Hard pode ser incompatível com o jogo.
+- Os mods são opcionais e não vêm no executável nem neste repositório. Aponte o painel para a pasta local `Ferramentas` se ela não for detectada. Ela deve conter `Mod Universal tipo save editor/0x52_URM.rpa`, `soft/game/_mods/ZLZK_UGU_soft` e/ou `hard/game/_mods/ZLZK_UGU_hard`. O painel não sobrescreve instalações manuais nem remove arquivos alterados. Desativar um mod retira seus arquivos, mas não desfaz alterações já gravadas nos saves.
+
+### Revisão Ren'Py
+
+A página **Revisão Ren'Py** abre os `.rpy` do jogo selecionado, mesmo se ele foi traduzido fora do app. Mostra arquivo, linha, texto original e tradução. O modo **Antes de importar** permite revisar o TXT da exportação atual sem alterar o jogo. As falas recuperadas da memória são somente leitura nesse modo.
+
+Use `Ctrl+F` para buscar, `Ctrl+H` para substituir na tradução ou `Ctrl+G` para ir a uma linha. A busca oferece regex, diferenciação de maiúsculas, palavra inteira e filtros por arquivo ou aviso. Substituir em lote mostra uma prévia e não grava nada até **Salvar**.
+
+A importação sem avisos não abre a revisão. Quando houver alertas, o painel permite ir até a fala e marcar falsos positivos como vistos. Erros estruturais não podem ser dispensados. Salvar no jogo cria um backup e pode atualizar a memória se você marcar essa opção. O modo de revisão é opcional: ative-o com o jogo fechado, reabra e use `Shift+R` uma vez para iniciar a recarga nativa. Se não recarregar, repita o atalho ou reabra o jogo.
+
+### Diagnóstico Ren'Py
+
+Em **Projeto → Diagnóstico Ren'Py**, use **Executar Lint** para verificar os scripts já instalados com um SDK compatível. Se o jogo não abrir, confira **Erros de script**, **Traceback do jogo** e **Log do jogo**, quando existirem. O Lint não corrige os scripts, não avalia a qualidade da tradução e executa o código de inicialização; use somente em projetos confiáveis, com o jogo fechado. O relatório pode ser lido, copiado ou aberto no editor pelo painel. O atalho para o Lint também permanece na tela **Importar**.
+
+**Ativar console (Shift+O)** instala um auxiliar removível que libera apenas o console, sem habilitar o modo desenvolvedor. Feche e reabra o jogo após ativar ou desativar. Se o modo de revisão já estiver ativo, o Ren'Py já permite o atalho. No jogo, `Shift+O` (letra O) abre o console e `Esc` fecha. Para começar sem alterar o jogo, use `help` ou consulte o idioma atual com `_preferences.language`. O console pode executar código e alterar o estado do jogo; não cole comandos de origem desconhecida. [Ferramentas de diagnóstico do Ren'Py](https://www.renpy.org/doc/html/developer_tools.html)
 - Os SDKs são procurados na pasta configurada, no padrão `renpy-<versão>-sdk`, com `renpy.exe` (Windows) ou `renpy.sh` (Linux) na raiz.
 - `Abrir launcher`: abre o launcher compatível com a versão detectada (mesmo `major.minor`, patch mais próximo).
 - `Launcher manual`: permite escolher um launcher quando não há compatível automático.

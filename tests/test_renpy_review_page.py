@@ -1,0 +1,169 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+try:
+    from PySide6.QtCore import QEventLoop, QSettings, QTimer
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from qt_preview import MainWindow, PAGE_IMPORT, PAGE_PROJECT, PAGE_REVIEW
+    from renpy_review_page import review_pattern, substitute
+except ImportError:
+    QApplication = None
+
+from translator_core.orchestrator import exportar
+from translator_core.renpy_editor import load_game, load_txt
+
+
+@unittest.skipIf(QApplication is None, "PySide6 não instalado")
+class ReviewPageTests(unittest.TestCase):
+    def setUp(self):
+        self.app = QApplication.instance() or QApplication([])
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        env = patch.dict(os.environ, {"LOCALAPPDATA": str(self.root), "XDG_DATA_HOME": str(self.root),
+                                      "INTERFACE_TRADUTORES_MEMORY_DIR": str(self.root / "memory")})
+        env.start()
+        self.addCleanup(env.stop)
+        settings = patch("qt_preview.QSettings", return_value=QSettings(str(self.root / "review.ini"), QSettings.IniFormat))
+        settings.start()
+        self.addCleanup(settings.stop)
+        self.window = MainWindow()
+        self.addCleanup(self.window.close)
+        self.page = self.window.review_page
+
+    def game(self, name, source="This is a sufficiently long untranslated line."):
+        project = self.root / name
+        path = project / "game/tl/portuguese/script.rpy"
+        path.parent.mkdir(parents=True)
+        path.write_text(f'translate portuguese dialogue:\n    # e "{source}"\n    e "Tradução anterior."\n', encoding="utf-8")
+        return project, path
+
+    def export(self, project, changes=None):
+        self.window.project_input.setText(str(project))
+        self.window.export_project = str(project)
+        self.window.export_language = "portuguese"
+        self.window.export_engine = "renpy"
+        ws = self.window.review_workspace()
+        result = exportar("renpy", project, ws.parent)
+        self.assertTrue(result.success, result.message)
+        txt = ws / "translation.txt"
+        data = (ws / "all_translations.txt").read_text(encoding="utf-8-sig")
+        if changes:
+            data = data.replace(*changes)
+        txt.write_text(data, encoding="utf-8-sig")
+        self.window.translated_input.setText(str(txt))
+        return ws, txt
+
+    def wait_loader(self):
+        thread = self.page.thread
+        if thread is not None:
+            loop = QEventLoop()
+            thread.finished.connect(loop.quit)
+            QTimer.singleShot(5000, loop.quit)
+            loop.exec()
+        self.assertIsNone(self.page.thread)
+
+    def test_switch_projects_without_export_and_cancel_preserves_draft(self):
+        one, _ = self.game("Primeiro")
+        two, _ = self.game("Segundo", source="Another source.")
+        self.window.project_input.setText(str(one))
+        self.window.show_page(PAGE_REVIEW)
+        self.wait_loader()
+        self.assertEqual(self.page.model.doc.project, one)
+        self.page.translation.setPlainText("Não foi salvo")
+        with patch("renpy_review_page.QMessageBox.question", return_value=QMessageBox.Cancel):
+            self.window.set_dropped_project(str(two))
+        self.assertEqual(self.page.model.drafts, {0: "Não foi salvo"})
+        self.assertEqual(self.window.project_input.text(), str(one))
+        with patch("renpy_review_page.QMessageBox.question", return_value=QMessageBox.Discard):
+            self.window.set_dropped_project(str(two))
+        self.assertEqual(self.window.stack.currentIndex(), PAGE_PROJECT)
+        self.window.show_page(PAGE_REVIEW)
+        self.wait_loader()
+        self.assertEqual(self.page.model.doc.project, two)
+        self.assertEqual(self.page.original.toPlainText(), "Another source.")
+        self.assertFalse(self.page.model.drafts)
+
+    def test_regex_case_unicode_word_and_replacement_groups(self):
+        literal = review_pattern("ação", False, False, True)
+        self.assertTrue(literal.match("AÇÃO").hasMatch())
+        self.assertFalse(literal.match("traduçãoação").hasMatch())
+        self.assertFalse(review_pattern("[", True, False, False).isValid())
+        regex = review_pattern("(texto)", True, False, False)
+        self.assertEqual(substitute(regex, "🤍 Texto texto", "[$1]", True), "🤍 [Texto] [texto]")
+        with self.assertRaises(ValueError):
+            substitute(regex, "texto", "$2", True)
+        self.assertEqual(substitute(regex, "texto", "$1", False), "$1")
+
+    def test_search_goto_and_draft_replace_no_disk_write(self):
+        project, path = self.game("Test")
+        original = path.read_bytes()
+        self.page.show_document(load_game(project, "portuguese"))
+        self.page.search.setText("Tradução")
+        self.page.replacement.setText("Revisão")
+        with patch("renpy_review_page.QMessageBox.exec", return_value=QMessageBox.Yes):
+            self.page.apply_replace(True)
+        self.assertEqual(self.page.model.drafts, {0: "Revisão anterior."})
+        self.assertEqual(path.read_bytes(), original)
+        self.page.search.setText("not matching")
+        self.page.update_filter()
+        with patch("renpy_review_page.QInputDialog.getText", return_value=("game/tl/portuguese/script.rpy:3", True)), patch(
+            "renpy_review_page.QMessageBox.question", return_value=QMessageBox.Yes,
+        ):
+            self.page.go_line()
+        self.assertEqual(self.page.selected_row, 0)
+        self.assertTrue(self.page.save())
+        self.assertIn("Revisão anterior.", path.read_text(encoding="utf-8"))
+
+    def test_no_warning_does_not_open_review_manual_or_automatic(self):
+        project, _ = self.game("Test")
+        _, txt = self.export(project, ("This is a sufficiently long untranslated line.", "Frase traduzida."))
+        self.window.show_page(PAGE_IMPORT)
+        for automatic in (False, True):
+            self.window.automatic_flow = automatic
+            try:
+                with patch("qt_preview.choose_issue") as popup, patch("qt_preview.QThread") as worker, patch("qt_preview.ImportWorker"):
+                    self.window.start_import()
+                    popup.assert_not_called()
+                    worker.return_value.start.assert_called_once()
+            finally:
+                self.window.import_thread = None
+            self.assertEqual(self.window.stack.currentIndex(), PAGE_IMPORT)
+
+    def test_seen_keeps_the_same_occurrence_but_not_an_edited_or_external_txt(self):
+        project, _ = self.game("Test")
+        workspace, txt = self.export(project)
+        with patch("qt_preview.choose_issue", side_effect=lambda *args: args[2][0]):
+            self.assertFalse(self.window.confirm_renpy_review(str(project), str(txt)))
+        self.assertEqual(self.window.stack.currentIndex(), PAGE_REVIEW)
+        self.assertEqual(self.page.selected_row, 0)
+        self.page.issue_list.setCurrentIndex(self.page.issue_model.index(0, 0))
+        self.page.mark_one()
+        with patch("qt_preview.choose_issue") as popup:
+            self.assertTrue(self.window.confirm_renpy_review(str(project), str(txt)))
+            popup.assert_not_called()
+        self.page.translation.setPlainText("This is a sufficiently long untranslated line. This is a sufficiently long untranslated line.")
+        self.assertTrue(self.page.save())
+        with patch("qt_preview.choose_issue", return_value=None) as popup:
+            self.assertFalse(self.window.confirm_renpy_review(str(project), str(txt)))
+            popup.assert_called_once()
+        txt.write_text("=== ARQUIVO_000 ===\nOutra tradução longa.\n\n", encoding="utf-8")
+        doc = load_txt(project, "portuguese", workspace, txt)
+        self.assertFalse(self.window.review_seen_for(doc))
+
+    def test_mark_all_cannot_accept_a_structurally_invalid_row(self):
+        project, _ = self.game("Blocked", source="Say hello [name].")
+        workspace, txt = self.export(project, ("Say hello [PLACEHOLDER_0].", "Diga olá."))
+        doc = load_txt(project, "portuguese", workspace, txt)
+        self.page.show_document(doc)
+        with patch("renpy_review_page.QMessageBox.question", return_value=QMessageBox.Yes):
+            self.page.mark_all()
+        self.assertTrue(any(issue.blocking for issue in self.page.issues))
+        with patch("qt_preview.choose_issue", return_value=None) as popup:
+            self.assertFalse(self.window.confirm_renpy_review(str(project), str(txt)))
+            self.assertTrue(any(issue.blocking for issue in popup.call_args.args[2]))

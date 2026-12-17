@@ -182,9 +182,13 @@ def pre_validar_importacao(
                 warnings.append(
                     f"Chave {chave}: {len(tr_list)} traduções vs {expected_count} esperada(s) pelo plano."
                 )
-            if len(ph_list) != expected_count:
+            # Each Ren'Py placeholder block may end with an empty separator.
+            placeholder_count = len(ph_list)
+            if placeholder_count == expected_count + 1 and not ph_list[-1]:
+                placeholder_count -= 1
+            if placeholder_count != expected_count:
                 warnings.append(
-                    f"Chave {chave}: {len(ph_list)} placeholders vs {expected_count} esperado(s) pelo plano."
+                    f"Chave {chave}: {placeholder_count} placeholders vs {expected_count} esperado(s) pelo plano."
                 )
 
     elif normalized == ENGINE_RPGM:

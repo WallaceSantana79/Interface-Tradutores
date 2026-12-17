@@ -3531,6 +3531,9 @@ if not defined WT_SESSION (
 "%SystemRoot%\System32\reg.exe" delete "HKCU\Console\MyScript" /f %DEBUGREDIR%
 "%SystemRoot%\System32\reg.exe" delete "HKCU\Console\UnRen-forall.bat" /f %DEBUGREDIR%
 
-if defined val exit !val!
+:: A normal menu exit keeps the original project path in %~1.
+:: Only explicit numeric cleanup statuses should affect the exit code.
+if "!val!"=="2" exit 2
+if "!val!"=="3" exit 3
 
 exit 0

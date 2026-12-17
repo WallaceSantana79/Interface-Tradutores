@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import unittest
 import uuid
 from pathlib import Path
@@ -109,14 +110,16 @@ class RenpyPrepareTests(unittest.TestCase):
         self.assertFalse(copied.exists())
 
     def test_execute_unren_folder_windows_passes_project_argument(self) -> None:
-        project = self.root / "game_unren_folder"
+        project = self.root / "Jogo com espacos & %PATH%"
         project.mkdir(parents=True)
         unren_dir = self.root / "UnRen-forall-la_0.77-le_9.7.60-cu_9.7.80"
         unren_dir.mkdir(parents=True)
         script = unren_dir / "UnRen-forall.bat"
-        script.write_text("@echo off\necho teste\n", encoding="utf-8")
+        script.write_text('if "%~1" == "--norelaunch" set "TEMPDIR=%~2"\n', encoding="utf-8")
 
-        with patch("translator_core.renpy_prepare._is_windows", return_value=True):
+        with patch("translator_core.renpy_prepare._is_windows", return_value=True), patch.dict(
+            os.environ, {"SystemRoot": r"C:\Windows", "WT_SESSION": "parent-session"},
+        ), patch("subprocess.CREATE_NEW_CONSOLE", 0x10, create=True):
             with patch("subprocess.Popen") as popen_mock:
                 popen_mock.return_value = SimpleNamespace()
                 executed = executar_unren_em_pasta(project, unren_dir, abrir_interativo=True)
@@ -124,11 +127,68 @@ class RenpyPrepareTests(unittest.TestCase):
         self.assertEqual(executed, script)
         popen_mock.assert_called_once()
         args, kwargs = popen_mock.call_args
-        self.assertEqual(
-            args[0],
-            ["cmd", "/c", "start", "", "/D", str(unren_dir), script.name, str(project)],
+        self.assertNotIn("--norelaunch", args[0])
+        self.assertNotIn(str(project), args[0])
+        self.assertEqual(kwargs["cwd"], unren_dir.resolve())
+        self.assertEqual(kwargs["env"]["_IT_UNREN_PROJECT"], str(project.resolve()))
+        self.assertNotIn("WT_SESSION", kwargs["env"])
+        self.assertEqual(kwargs["creationflags"], 0x10)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows cmd.exe")
+    def test_unren_keeps_script_folder_and_project_arguments_with_real_cmd(self) -> None:
+        unren = self.root / "Ferramentas & (teste)"
+        project = self.root / "Jogo com espa\u00e7o, & %PATH%"
+        unren.mkdir()
+        project.mkdir()
+        script = unren / "UnRen & teste.bat"
+        script.write_text(
+            '@echo off\nif "%~1" == "--norelaunch" set "TEMPDIR=%~2"\n'
+            'echo "%~1"\necho "%~2"\necho "!PATH!"\ncd\nexit 19\n',
+            encoding="ascii",
         )
-        self.assertEqual(kwargs.get("cwd"), unren_dir)
+        with patch("subprocess.Popen") as popen:
+            executar_unren_em_pasta(project, unren, script_name=script.name)
+        args, kwargs = popen.call_args
+        self.assertIn(" & pause & ", args[0])
+        kwargs.pop("creationflags")
+        result = subprocess.run(*args, **kwargs, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        first, second, delayed_expansion, cwd, *_ = result.stdout.splitlines()
+        self.assertTrue(first.endswith(b', & %PATH%"'))
+        self.assertEqual(second, b'""')
+        self.assertEqual(delayed_expansion, b'"!PATH!"')
+        self.assertTrue(cwd.endswith(b"\\Ferramentas & (teste)"))
+        self.assertIn(b"UnRen terminou com erro", result.stdout)
+        self.assertEqual(result.returncode, 1)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows cmd.exe")
+    def test_bundled_unren_exit_does_not_reuse_cleanup_error(self) -> None:
+        tools = Path(__file__).resolve().parents[1] / "FERRAMENTAS - TRADUZIR - RENPY"
+        names = ("UnRen-forall.bat", "UnRen-current.bat", "UnRen-legacy.bat")
+        packages = [folder for folder in tools.glob("UnRen-forall-*")
+                    if all((folder / name).is_file() for name in names)]
+        self.assertTrue(packages)
+        project = self.root / "Jogo com espacos"
+        project.mkdir()
+        script = self.root / "UnRen-forall.bat"
+        cmd = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
+        for package in packages:
+            for name in names:
+                bundled = (package / name).read_text(encoding="utf-8")
+                exit_logic = bundled.split(':: Remove old bug entries', 1)[1].splitlines()
+                exit_logic = "\n".join(exit_logic[3:])
+                for call, status in (("goto :exitn", 0), ("call :exitn 0", 0), ("call :exitn 2", 2), ("call :exitn 3", 3)):
+                    with self.subTest(script=name, call=call):
+                        script.write_text(
+                            '@echo off\nsetlocal EnableDelayedExpansion\n'
+                            f'{call}\nexit 99\n:exitn\nset "val=%~1"\n'
+                            f'"{cmd}" /d /c exit /b 1\n{exit_logic}\n',
+                            encoding="utf-8",
+                        )
+                        result = subprocess.run(
+                            f'"{cmd}" /d /s /c ""{script}" "{project}""',
+                            executable=cmd, capture_output=True, timeout=10,
+                        )
+                        self.assertEqual(result.returncode, status, result.stderr)
 
     def test_apply_force_language_to_game_folder(self) -> None:
         project = self.root / "game_force"

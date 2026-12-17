@@ -248,6 +248,28 @@ def selecionar_launcher_compativel(
     return same_major_minor[0]
 
 
+def _open_unren_windows(script: Path, project: Path | None = None) -> None:
+    windows_dir = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
+    if not windows_dir:
+        raise RuntimeError("Não foi possível localizar a pasta do Windows para abrir o UnRen.")
+    cmd = str(Path(windows_dir) / "System32" / "cmd.exe")
+    env = dict(os.environ, _IT_UNREN_SCRIPT=script.name, _IT_UNREN_PERCENT="%")
+    # This is a new console, not the parent's Windows Terminal session.
+    env.pop("WT_SESSION", None)
+    invocation = r'".\!_IT_UNREN_PERCENT!_IT_UNREN_SCRIPT!_IT_UNREN_PERCENT!"'
+    if project is not None:
+        # UnRen also treats its second argument as a language override.
+        env["_IT_UNREN_PROJECT"] = str(project.resolve())
+        invocation += ' "!_IT_UNREN_PERCENT!_IT_UNREN_PROJECT!_IT_UNREN_PERCENT!"'
+
+    # The outer shell expands only the percent signs, keeping the quoted paths
+    # intact until the inner shell parses them and runs the batch normally.
+    child = f'"{cmd}" /d /s /v:off /c "{invocation}"'
+    on_error = "(echo. & echo [Interface Tradutores] UnRen terminou com erro. Verifique as mensagens acima. & pause & exit /b 1)"
+    command = f'"{cmd}" /d /s /v:on /c "{child} || {on_error}"'
+    subprocess.Popen(command, executable=cmd, cwd=script.parent.resolve(), env=env, creationflags=subprocess.CREATE_NEW_CONSOLE)
+
+
 def preparar_descompactador(
     project_dir: str | Path,
     source_bat_or_txt: str | Path,
@@ -283,8 +305,7 @@ def preparar_descompactador(
 
     if abrir_interativo:
         if _is_windows():
-            command = f'start "UnRen" /D "{project}" "{destination}"'
-            subprocess.Popen(command, cwd=project, shell=True)
+            _open_unren_windows(destination)
         else:
             if destination.suffix.lower() == ".bat":
                 wine_bin = shutil.which("wine")
@@ -323,10 +344,7 @@ def executar_unren_em_pasta(
 
     if abrir_interativo:
         if _is_windows():
-            subprocess.Popen(
-                ["cmd", "/c", "start", "", "/D", str(source_dir), script.name, str(project)],
-                cwd=source_dir,
-            )
+            _open_unren_windows(script, project)
         else:
             wine_bin = shutil.which("wine")
             if not wine_bin:

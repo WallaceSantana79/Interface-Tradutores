@@ -1,5 +1,6 @@
 import hashlib
 import io
+import os
 import tempfile
 import threading
 import unittest
@@ -8,7 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from translator_core.argos_translate import (
-    MODEL_FILES, MODEL_ID, ArgosTranslateConfig, _install_model, _translate_argos_batches, model_ready, translate_renpy_argos,
+    MODEL_FILES, MODEL_ID, ArgosTranslateConfig, _install_model, _translate_argos_batches, _translate_batch,
+    model_ready, translate_renpy_argos,
 )
 from translator_core.unofficial_translate import (
     ARGOS_LOCAL, _Progress, checkpoint_path_for, export_pending_renpy, import_pending_renpy, output_path_for,
@@ -85,6 +87,58 @@ class ArgosTests(unittest.TestCase):
         self.assertTrue(result.success, result.message)
         self.assertIn("Adeus.", previous.read_text(encoding="utf-8-sig"))
         self.assertFalse(checkpoint_path_for(self.source, ARGOS_LOCAL).exists())
+
+    def test_recovery_keeps_punctuation_after_player_name(self):
+        from translator_core.orchestrator import exportar, importar
+
+        project = self.root / "game_project"
+        script = project / "game" / "tl" / "portuguese" / "script.rpy"
+        script.parent.mkdir(parents=True)
+        script.write_text(
+            'translate portuguese example:\n    # mc "[player_name]. We... emailed?"\n'
+            '    mc "[player_name]. We... emailed?"\n',
+            encoding="utf-8",
+        )
+        workspace = self.root / "workspace"
+        translated = "Nós... mandamos um e-mail?"
+
+        def translate(texts):
+            self.assertIn(texts, [["[PLACEHOLDER_0]. We... emailed?"], ["We... emailed?"]])
+            return [translated]
+
+        with patch.dict(os.environ, {"INTERFACE_TRADUTORES_MEMORY_DIR": str(self.root / "memory")}):
+            exported = exportar("renpy", project, workspace)
+            self.assertTrue(exported.success, exported.message)
+            source = workspace / "renpy" / "all_translations.txt"
+            with patch("translator_core.argos_translate._make_translator", return_value=translate):
+                result = translate_renpy_argos(ArgosTranslateConfig(source, self.model))
+            self.assertTrue(result.success, result.message)
+            imported = importar("renpy", project, workspace, Path(result.generated_files[0]), criar_backup=False)
+            self.assertTrue(imported.success, imported.message)
+        self.assertIn(f'mc "[player_name]. {translated}"', script.read_text(encoding="utf-8-sig"))
+
+    def test_direct_results_with_glued_words_use_recovery_but_valid_results_do_not(self):
+        bad = "[PLACEHOLDER_0], listen to me."
+        good = "[PLACEHOLDER_1]: please hurry."
+        spaced = "Ask [PLACEHOLDER_2] tomorrow."
+        reordered = "Ask [PLACEHOLDER_3] for help."
+        replacements = iter([
+            ["[PLACEHOLDER_0]Escute.", "[PLACEHOLDER_1]: Depressa.", "Pergunte [PLACEHOLDER_2]amanhã.", "Peça ajuda a [PLACEHOLDER_3]."],
+            ["Escute.", "Pergunte.", "amanhã."],
+        ])
+
+        def translate(texts):
+            if len(texts) == 3 and texts[0] != bad:
+                self.assertEqual(texts, ["listen to me.", "Ask", "tomorrow."])
+            return next(replacements)
+
+        result, recovered = _translate_batch([bad, good, spaced, reordered], translate)
+        self.assertEqual(result, {
+            bad: "[PLACEHOLDER_0], Escute.", good: "[PLACEHOLDER_1]: Depressa.",
+            spaced: "Pergunte [PLACEHOLDER_2] amanhã.",
+            reordered: "Peça ajuda a [PLACEHOLDER_3].",
+        })
+        self.assertEqual(recovered, 2)
 
     def test_cancel_saves_valid_batch_and_resume_does_not_translate_it_again(self):
         cancel = threading.Event()

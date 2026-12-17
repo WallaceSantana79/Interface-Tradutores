@@ -9,7 +9,7 @@ import threading
 import time
 import urllib.request
 import zipfile
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -30,6 +30,9 @@ MODEL_SHA256 = "1d1cd5e9540c6b38c258bed002a42d3b311b8a189acb74feaa311ef30d175c5b
 MODEL_FILES = ("sentencepiece.model", "model/config.json", "model/model.bin", "model/shared_vocabulary.json")
 BATCH_SIZE = 16
 TOKEN_LIMIT = 512
+_PLACEHOLDER_BOUNDARY_RE = re.compile(r"(\[PLACEHOLDER_\d+\])([.!?,:;\u2026]+ *| +)(?=[^\W\d_])")
+_FRAGMENT_PREFIX_RE = re.compile(r"^ *[.!?,:;\u2026]+ *")
+_GLUED_PLACEHOLDER_RE = re.compile(r"(\[PLACEHOLDER_\d+\])(?=[^\W\d_])")
 
 
 @dataclass(frozen=True)
@@ -148,36 +151,59 @@ def _validated(source: str, result: str) -> bool:
     return True
 
 
+def _keeps_placeholder_boundaries(source: str, result: str) -> bool:
+    required = _PLACEHOLDER_BOUNDARY_RE.findall(source)
+    if not required:
+        return True
+    glued = Counter(_GLUED_PLACEHOLDER_RE.findall(result)) - Counter(_GLUED_PLACEHOLDER_RE.findall(source))
+    if any(token in glued for token, _ in required):
+        return False
+    punctuation = Counter((token, separator) for token, separator in required if separator.strip())
+    return not (punctuation - Counter(_PLACEHOLDER_BOUNDARY_RE.findall(result)))
+
+
 def _translate_batch(
     sources: list[str],
     translate: Callable[[list[str]], list[str]],
     *,
     translate_fragments: Callable[[list[str]], list[str]] | None = None,
     recovery_batch_size: int = BATCH_SIZE,
+    protect_placeholder_boundaries: bool = True,
 ) -> tuple[dict[str, str], int]:
     valid = {}
     fragments = {}
     for source, target in zip(sources, translate(sources), strict=True):
-        if _validated(source, target):
+        if _validated(source, target) and (not protect_placeholder_boundaries or _keeps_placeholder_boundaries(source, target)):
             valid[source] = target
         elif TOKEN_RE.search(source):
             fragments[source] = re.split(f"({TOKEN_RE.pattern})", source)
-    work = [(source, index, part) for source, parts in fragments.items()
-            for index, part in enumerate(parts)
-            if not TOKEN_RE.fullmatch(part) and any(char.isalpha() for char in part)]
+    work = []
+    for source, parts in fragments.items():
+        for index, part in enumerate(parts):
+            if TOKEN_RE.fullmatch(part) or not any(char.isalpha() for char in part):
+                continue
+            prefix = part[:len(part) - len(part.lstrip())]
+            if protect_placeholder_boundaries and index and parts[index - 1].startswith("[PLACEHOLDER_"):
+                # Leading punctuation can belong to the placeholder, not the next sentence.
+                separator = _FRAGMENT_PREFIX_RE.match(part)
+                if separator:
+                    prefix = separator.group()
+            body = part[len(prefix):].rstrip()
+            trailing = part[len(part.rstrip()):]
+            work.append((source, index, body, prefix, trailing))
     invalid = set()
     recover = translate_fragments or translate
     for start in range(0, len(work), recovery_batch_size):
         batch = work[start:start + recovery_batch_size]
-        for (source, index, part), translated in zip(batch, recover([part.strip() for _, _, part in batch]), strict=True):
-            if not _validated(part.strip(), translated):
+        for (source, index, body, prefix, trailing), translated in zip(
+            batch, recover([body for _, _, body, _, _ in batch]), strict=True,
+        ):
+            if not _validated(body, translated):
                 invalid.add(source)
                 continue
-            if part.rstrip()[-1].isalnum():
+            if body[-1].isalnum():
                 translated = translated.removesuffix(".")
-            leading = part[:len(part) - len(part.lstrip())]
-            trailing = part[len(part.rstrip()):]
-            fragments[source][index] = leading + translated + trailing
+            fragments[source][index] = prefix + translated + trailing
     recovered = 0
     for source, parts in fragments.items():
         target = "".join(parts)

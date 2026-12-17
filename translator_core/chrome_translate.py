@@ -202,7 +202,10 @@ def translate_renpy_chrome(config: ChromeTranslateConfig) -> JobResult:
                 fragments = _FragmentCache(translate)
                 try:
                     for start in range(0, len(pending), BATCH_SIZE):
-                        results, count = _translate_batch(pending[start:start + BATCH_SIZE], translate, translate_fragments=fragments)
+                        results, count = _translate_batch(
+                            pending[start:start + BATCH_SIZE], translate, translate_fragments=fragments,
+                            protect_placeholder_boundaries=False,
+                        )
                         recovered += count
                         for text, result in results.items():
                             state.record(text, result)

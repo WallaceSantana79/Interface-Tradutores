@@ -99,9 +99,9 @@ Na Visão geral, a biblioteca permite adicionar pastas de jogos, alternar entre 
 Na tela **Tradução automática** existe a opção **Exportar + traduzir + importar automaticamente**.
 Ela exporta, traduz com o serviço selecionado e segue para a importação normal. O Google não oficial pede confirmação antes de enviar textos pela internet; o Ollama processa localmente. Se uma etapa falhar ou for cancelada, o TXT exportado permanece disponível para o fluxo manual.
 
-Na tela **Tradução automática**, a seleção oferece Ollama e Google não oficial (experimental, somente para TXT Ren'Py). O método do Google usa uma resposta JSON e envia as falas pela internet, sem chave de API; funcionamento, limites e privacidade não são garantidos. Antes de enviar, o aplicativo pede confirmação. O serviço pode bloquear requisições ou mudar sem aviso. O Ollama e a tradução manual continuam disponíveis.
+Na tela **Tradução automática**, a seleção oferece Ollama, Argos (local), Chrome Translator (local) e Google não oficial. Argos, Chrome Translator e Google são experimentais e limitados a exportações Ren'Py. O método do Google usa uma resposta JSON e envia as falas pela internet, sem chave de API; funcionamento, limites e privacidade não são garantidos. Antes de enviar, o aplicativo pede confirmação. O serviço pode bloquear requisições ou mudar sem aviso.
 
-O Google experimental agrupa até oito falas por solicitação e processa até três lotes simultâneos. Falas protegidas idênticas são reutilizadas durante a mesma execução. Os identificadores e placeholders de cada lote são conferidos; se a resposta for ambígua, o lote é refeito fala por fala. Se um código for alterado, o app tenta traduzir os trechos de texto separadamente, preservando os códigos originais; essa tentativa pode perder parte do contexto. Se ainda houver erro, a linha é informada e o progresso é mantido. Limites de acesso e erros de rede não são contornados. O resultado informa tempo, requisições, repetições reaproveitadas, lotes refeitos e falas recuperadas por trechos.
+O Google experimental agrupa até oito falas por solicitação e processa até três lotes simultâneos. Falas protegidas idênticas são reutilizadas durante a mesma execução. Se os identificadores do lote estiverem intactos e na ordem correta, só as falas que não passaram na validação são reenviadas. Se não for possível associar com segurança cada resposta à fala original, o lote é refeito fala por fala. Se um código ainda for alterado na tentativa individual, o app tenta traduzir os trechos de texto separadamente; essa recuperação pode perder parte do contexto. Se ainda houver erro, a linha é informada e o progresso é mantido. Limites de acesso e erros de rede não são contornados. O resultado informa tempo, requisições, lotes refeitos total ou parcialmente, reenvios evitados e falas recuperadas por trechos.
 
 Para projetos grandes, a opção **Ritmo econômico** usa um lote por vez e espera pelo menos um segundo entre requisições, inclusive nas tentativas individuais. Isso não garante evitar bloqueios. Ao receber HTTP 429, o app pausa novos envios, salva as falas validadas e mostra a contagem regressiva. Respeita o prazo do serviço ou, sem prazo, espera 60 segundos na primeira pausa e 120 na segunda. Faz até duas retomadas automáticas, com um lote por vez. Se a espera pedida passar de 15 minutos ou o limite persistir, encerra a execução preservando o progresso. O tempo em pausa não entra no tempo ativo.
 
@@ -112,6 +112,20 @@ Para continuar manualmente, cancele a tradução se ela estiver pausada e clique
 Falhas temporárias de rede ou respostas HTTP 500/502/503/504 sem prazo de espera são tentadas novamente até duas vezes, com intervalos crescentes. HTTP 429 interrompe a operação e preserva o progresso: não há troca automática de método nem tentativa de contornar o limite. Se o servidor indicar um prazo com `Retry-After`, ele é informado; respostas que indicam prazo não são repetidas antes dele.
 
 O tempo exibido ao final é a soma do tempo ativo das tentativas, sem incluir o período parado entre elas. O tempo é salvo no checkpoint periodicamente, ao cancelar e em caso de falha; um encerramento inesperado pode perder os segundos desde o último salvamento. Checkpoints anteriores a esse recurso continuam funcionando, mas o tempo das tentativas anteriores não está disponível e será indicado como tal. A contagem de requisições e de recuperações corresponde apenas à última execução.
+
+### Argos offline para Ren'Py
+
+Selecione **Argos (local, experimental)** para traduzir de inglês para português brasileiro. No primeiro uso, o app pede autorização para baixar cerca de 66 MB do [modelo Argos 1.9](https://github.com/argosopentech/argospm-index/blob/main/index.json). O pacote é verificado antes de instalar em `%LOCALAPPDATA%\InterfaceTradutores\models\argos` no Windows. Depois disso, a tradução roda na CPU e não envia falas pela internet. O modelo é derivado do OPUS-MT de Jörg Tiedemann e Santhosh Thottingal (EAMT 2020, CC BY 4.0).
+
+Se já houver progresso do Google para a mesma exportação, você pode usar **Aproveitar as falas já validadas no progresso do Google**. O Argos copia essas traduções sem alterar o checkpoint do Google e traduz apenas o que falta. O resultado vai para `all_translations.argos_ptbr.txt`. Se algumas falas não passarem na validação, o progresso do Argos fica salvo: selecione esse motor para retomar ou use **Exportar pendências** e **Carregar pendências traduzidas**. Revise a tradução antes de importar: o validador verifica a estrutura, não o sentido.
+
+Em CPUs com mais núcleos, o Argos processa lotes em paralelo sem alterar o modelo, a quantização, o tamanho de lote de 16 ou o `beam_size=4`. A saída continua na ordem da exportação. O tempo ativo também é mostrado quando sobram falas pendentes.
+
+### Chrome Translator local para Ren'Py
+
+Selecione **Chrome Translator (local, experimental)** para traduzir de inglês para português. Requer o Google Chrome atualizado com a [Translator API](https://developer.chrome.com/docs/ai/translator-api) disponível. O app abre o navegador em segundo plano com um perfil separado em `%LOCALAPPDATA%\InterfaceTradutores\chrome-translator-profile` no Windows. O Chrome pode baixar o modelo na primeira execução, mas as falas são traduzidas no dispositivo em uma página local sem acesso à rede.
+
+O TXT concluído fica em `all_translations.chrome_pt.txt`. Na recuperação de marcadores, o Chrome reaproveita traduções validadas de trechos idênticos durante a execução, sem alterar a validação de cada fala. O resultado separa o tempo de preparação do tempo de tradução e validação. Se faltar alguma fala, use **Exportar pendências** e depois **Carregar pendências traduzidas**, com o Chrome selecionado. No fluxo automático, o app pede confirmação antes de importar, para permitir revisão.
 
 ### Memória de tradução Ren'Py
 
@@ -221,7 +235,7 @@ Na tela **Projeto**, com Ren'Py selecionado, estão disponíveis as ferramentas 
 
 - `Detectar versão`: tenta encontrar a versão lendo `renpy/version.py`, `renpy/__init__.py` e `log.txt`.
 - `Abrir jogo para preparação`: inicia o jogo para tentar detectar a versão do Ren'Py e solicita o encerramento após a detecção. Se a versão não for detectada em 60 segundos, o jogo continua aberto e deve ser fechado manualmente.
-- `Executar UnRen`: usa a pasta configurada do UnRen, executando o script a partir da própria pasta e passando o projeto como argumento.
+- `Executar UnRen`: usa a pasta configurada do UnRen, executando o script a partir da própria pasta e passando o projeto como único argumento. No Windows, abre um console separado e mantém a mensagem visível se o script retornar um erro.
 - Os SDKs são procurados na pasta configurada, no padrão `renpy-<versão>-sdk`, com `renpy.exe` (Windows) ou `renpy.sh` (Linux) na raiz.
 - `Abrir launcher`: abre o launcher compatível com a versão detectada (mesmo `major.minor`, patch mais próximo).
 - `Launcher manual`: permite escolher um launcher quando não há compatível automático.

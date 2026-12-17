@@ -411,6 +411,35 @@ class UnofficialTranslateTests(unittest.TestCase):
         self.assertIn("Olá [PLACEHOLDER_0]\n\nAdeus", output_path_for(self.path).read_text(encoding="utf-8-sig"))
         self.assertIn("lotes refeitos individualmente: 1", result.message)
 
+    def test_valid_markers_allow_retry_of_only_invalid_dialogues(self) -> None:
+        def translate(text, timeout):
+            if "ZXQ" in text:
+                return text.replace("Hello [PLACEHOLDER_0]", "Olá").replace("Goodbye", "Adeus no lote")
+            self.assertEqual(text, "Hello [PLACEHOLDER_0]")
+            return "Olá [PLACEHOLDER_0]"
+
+        with patch("translator_core.unofficial_translate._request_translation", side_effect=translate) as request:
+            result = translate_renpy_unofficial(UnofficialTranslateConfig(self.path, max_workers=1))
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(request.call_count, 2)
+        self.assertIn("Olá [PLACEHOLDER_0]\n\nAdeus no lote", output_path_for(self.path).read_text(encoding="utf-8-sig"))
+        self.assertIn("lotes com reenvio parcial: 1; reenvios individuais evitados: 1", result.message)
+
+    def test_valid_dialogues_are_checkpointed_if_a_selective_retry_is_rate_limited(self) -> None:
+        def translate(text, timeout):
+            if "ZXQ" in text:
+                return text.replace("Hello [PLACEHOLDER_0]", "Olá").replace("Goodbye", "Adeus no lote")
+            raise urllib.error.HTTPError("url", 429, "limit", {}, None)
+
+        with patch("translator_core.unofficial_translate._request_translation", side_effect=translate) as request:
+            result = translate_renpy_unofficial(UnofficialTranslateConfig(self.path, max_workers=1))
+        self.assertFalse(result.success)
+        self.assertIn("HTTP 429", result.message)
+        self.assertEqual(request.call_count, 2)
+        self.assertFalse(output_path_for(self.path).exists())
+        saved = json.loads(output_path_for(self.path).with_suffix(".txt.checkpoint.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(saved["completed"].values()), ["Adeus no lote"])
+
     def test_parallel_requests_preserve_order_and_reuse_duplicates(self) -> None:
         self.path.write_text("=== ARQUIVO_000 ===\nAlpha\n\nBeta\n\nAlpha\n", encoding="utf-8")
         barrier = threading.Barrier(2)

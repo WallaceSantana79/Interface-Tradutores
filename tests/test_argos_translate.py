@@ -1,0 +1,140 @@
+import hashlib
+import io
+import tempfile
+import threading
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+from translator_core.argos_translate import (
+    MODEL_FILES, MODEL_ID, ArgosTranslateConfig, _install_model, _translate_argos_batches, model_ready, translate_renpy_argos,
+)
+from translator_core.unofficial_translate import (
+    ARGOS_LOCAL, _Progress, checkpoint_path_for, export_pending_renpy, import_pending_renpy, output_path_for,
+)
+
+
+class ArgosTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.source = self.root / "all_translations.txt"
+        self.original = "=== ARQUIVO_000 ===\r\nHello [PLACEHOLDER_0]!\r\n\r\nGoodbye.\r\n\r\nHello [PLACEHOLDER_0]!\r\n"
+        self.source.write_bytes(self.original.encode("utf-8"))
+        self.model = self.root / "models" / MODEL_ID
+
+    def test_continue_google_without_modifying_its_checkpoint(self):
+        google = _Progress.load(self.source, "project")
+        google.record("Hello [PLACEHOLDER_0]!", "Olá [PLACEHOLDER_0]!")
+        google.save(50)
+        checkpoint = checkpoint_path_for(self.source)
+        saved = checkpoint.read_bytes()
+        config = ArgosTranslateConfig(self.source, self.model, source_scope="project", reuse_google=True)
+        with patch("translator_core.argos_translate._make_translator") as make:
+            make.return_value.return_value = ["Adeus."]
+            result = translate_renpy_argos(config)
+            make.return_value.assert_called_once_with(["Goodbye."])
+        self.assertTrue(result.success, result.message)
+        output = output_path_for(self.source, ARGOS_LOCAL)
+        self.assertEqual(output.read_bytes().decode("utf-8-sig"), self.original.replace("Hello", "Olá").replace("Goodbye.", "Adeus."))
+        self.assertEqual(checkpoint.read_bytes(), saved)
+        self.assertFalse(output_path_for(self.source).exists())
+
+    def test_conflicting_google_scope_is_not_reused(self):
+        _Progress.load(self.source, "other game").save(9)
+        config = ArgosTranslateConfig(self.source, self.model, source_scope="project", reuse_google=True)
+        with patch("translator_core.argos_translate._make_translator") as make:
+            result = translate_renpy_argos(config)
+            make.assert_not_called()
+        self.assertFalse(result.success)
+        self.assertIn("Google", result.message)
+        self.assertFalse(checkpoint_path_for(self.source, ARGOS_LOCAL).exists())
+
+    def test_legacy_google_progress_without_a_project_is_not_reused(self):
+        import json
+
+        google = _Progress.load(self.source, "")
+        checkpoint_path_for(self.source).write_text(json.dumps({
+            "source_sha256": google.digest, "provider": google.provider,
+            "lines": ["=== ARQUIVO_000 ===\r\n", "Olá [PLACEHOLDER_0]!\r\n"],
+        }), encoding="utf-8")
+        config = ArgosTranslateConfig(self.source, self.model, source_scope="project", reuse_google=True)
+        with patch("translator_core.argos_translate._make_translator") as make:
+            result = translate_renpy_argos(config)
+            make.assert_not_called()
+        self.assertFalse(result.success)
+        self.assertIn("não identifica o projeto", result.message)
+
+    def test_recover_fragments_and_finish_invalid_dialogues_manually(self):
+        config = ArgosTranslateConfig(self.source, self.model)
+        previous = output_path_for(self.source, ARGOS_LOCAL)
+        previous.write_text("keep old", encoding="ascii")
+        with patch("translator_core.argos_translate._make_translator") as make:
+            make.return_value.side_effect = [["Olá!", ""], ["Olá."]]
+            result = translate_renpy_argos(config)
+        self.assertFalse(result.success)
+        self.assertEqual(previous.read_text(encoding="ascii"), "keep old")
+        self.assertEqual(_Progress.load(self.source, "", ARGOS_LOCAL).completed, {"Hello [PLACEHOLDER_0]!": "Olá [PLACEHOLDER_0]!"})
+        pending = export_pending_renpy(self.source, provider=ARGOS_LOCAL)
+        self.assertTrue(pending.success, pending.message)
+        path = Path(pending.generated_files[0])
+        path.write_text(path.read_text(encoding="utf-8-sig").replace("Goodbye.", "Adeus."), encoding="utf-8-sig")
+        result = import_pending_renpy(self.source, path, provider=ARGOS_LOCAL)
+        self.assertTrue(result.success, result.message)
+        self.assertIn("Adeus.", previous.read_text(encoding="utf-8-sig"))
+        self.assertFalse(checkpoint_path_for(self.source, ARGOS_LOCAL).exists())
+
+    def test_cancel_saves_valid_batch_and_resume_does_not_translate_it_again(self):
+        cancel = threading.Event()
+        config = ArgosTranslateConfig(self.source, self.model, cancel)
+
+        def first_batch(sources):
+            self.assertEqual(sources, ["Hello [PLACEHOLDER_0]!"])
+            cancel.set()
+            return ["Olá [PLACEHOLDER_0]!"]
+
+        with patch("translator_core.argos_translate._make_translator", return_value=first_batch), patch("translator_core.argos_translate.BATCH_SIZE", 1):
+            result = translate_renpy_argos(config)
+        self.assertFalse(result.success)
+        self.assertIn("cancelada", result.message)
+        self.assertTrue(checkpoint_path_for(self.source, ARGOS_LOCAL).exists())
+        cancel.clear()
+        with patch("translator_core.argos_translate._make_translator") as make:
+            make.return_value.return_value = ["Adeus."]
+            result = translate_renpy_argos(config)
+            make.return_value.assert_called_once_with(["Goodbye."])
+        self.assertTrue(result.success, result.message)
+
+    def test_parallel_batches_preserve_input_order(self):
+        barrier = threading.Barrier(2)
+
+        def translate(texts):
+            barrier.wait(timeout=3)
+            return [f"Translated {text}" for text in texts]
+
+        with patch("translator_core.argos_translate._worker_layout", return_value=(2, 2)), patch(
+            "translator_core.argos_translate.BATCH_SIZE", 1,
+        ):
+            results = list(_translate_argos_batches(["First", "Second"], translate, None))
+        self.assertEqual(results, [({"First": "Translated First"}, 0), ({"Second": "Translated Second"}, 0)])
+
+    def test_download_checks_integrity_and_extracts_only_expected_files(self):
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as zf:
+            for name in MODEL_FILES:
+                zf.writestr(f"{MODEL_ID}/{name}", "model data")
+            zf.writestr(f"{MODEL_ID}/../../do-not-write", "unexpected")
+        data = archive.getvalue()
+        config = ArgosTranslateConfig(self.source, self.model)
+        with patch("translator_core.argos_translate.MODEL_SIZE", len(data)), patch("translator_core.argos_translate.urllib.request.urlopen") as request:
+            request.return_value = io.BytesIO(data)
+            with self.assertRaisesRegex(ValueError, "integridade"):
+                _install_model(config)
+            self.assertFalse(self.model.exists())
+            request.return_value = io.BytesIO(data)
+            with patch("translator_core.argos_translate.MODEL_SHA256", hashlib.sha256(data).hexdigest()):
+                _install_model(config)
+        self.assertTrue(model_ready(self.model))
+        self.assertFalse((self.model.parent / "do-not-write").exists())

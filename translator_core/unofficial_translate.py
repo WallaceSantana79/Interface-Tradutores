@@ -29,6 +29,8 @@ TOKEN_RE = re.compile(r'\[PLACEHOLDER_\d+\]|\\[nrt"\\]')
 HEADER_RE = re.compile(r"^===\s+ARQUIVO_\d+\s+===$")
 ENDPOINT = "https://translate.googleapis.com/translate_a/single"
 GOOGLE_JSON = "google-unofficial"
+ARGOS_LOCAL = "argos-local"
+CHROME_LOCAL = "chrome-local"
 MAX_AUTOMATIC_WAIT = 15 * 60
 
 
@@ -46,12 +48,13 @@ class UnofficialTranslateConfig:
     source_scope: str = ""
 
 
-def output_path_for(source: Path) -> Path:
-    return source.with_name(source.stem + ".google_ptbr" + source.suffix)
+def output_path_for(source: Path, provider: str = GOOGLE_JSON) -> Path:
+    suffix = {GOOGLE_JSON: ".google_ptbr", ARGOS_LOCAL: ".argos_ptbr", CHROME_LOCAL: ".chrome_pt"}[provider]
+    return source.with_name(source.stem + suffix + source.suffix)
 
 
-def checkpoint_path_for(source: Path) -> Path:
-    output = output_path_for(source)
+def checkpoint_path_for(source: Path, provider: str = GOOGLE_JSON) -> Path:
+    output = output_path_for(source, provider)
     return output.with_suffix(output.suffix + ".checkpoint.json")
 
 
@@ -159,7 +162,7 @@ def _normalize_single_response(result: str) -> str:
     return re.sub(r"[\r\n\t\x85\u2028\u2029]+", " ", result).strip()
 
 
-def _translate_batch(texts: list[str], timeout: int, cancel: threading.Event | None, pacer: RequestPacer | None = None, validated: SimpleQueue[tuple[str, str]] | None = None) -> tuple[dict[str, str], int, bool, int]:
+def _translate_batch(texts: list[str], timeout: int, cancel: threading.Event | None, pacer: RequestPacer | None = None, validated: SimpleQueue[tuple[str, str]] | None = None) -> tuple[dict[str, str], int, int, int]:
     if cancel is not None and cancel.is_set():
         raise InterruptedError("Tradução cancelada.")
     requests = 0
@@ -189,6 +192,8 @@ def _translate_batch(texts: list[str], timeout: int, cancel: threading.Event | N
             else:
                 time.sleep(delay)
         raise RuntimeError("Não foi possível completar a requisição.")
+    results = {}
+    retry = texts
     if len(texts) > 1:
         nonce = uuid4().hex.upper()
         while any(nonce in text for text in texts):
@@ -201,20 +206,23 @@ def _translate_batch(texts: list[str], timeout: int, cancel: threading.Event | N
             found = list(pattern.finditer(response))
             if [match.group() for match in found] != markers or response[:found[0].start()].strip():
                 raise ValueError("Marcadores do lote foram alterados.")
-            results = {}
-            for index, match in enumerate(found):
-                end = found[index + 1].start() if index + 1 < len(found) else len(response)
-                results[texts[index]] = _validate_result(texts[index], response[match.end():end].strip())
-            if validated is not None:
-                for item in results.items():
-                    validated.put(item)
-            return results, requests, False, 0
         except (ValueError, IndexError):
             # A malformed batch cannot safely be associated with its source lines.
             pass
-    results = {}
+        else:
+            retry = []
+            for index, match in enumerate(found):
+                text = texts[index]
+                end = found[index + 1].start() if index + 1 < len(found) else len(response)
+                try:
+                    results[text] = _validate_result(text, response[match.end():end].strip())
+                except ValueError:
+                    retry.append(text)
+                else:
+                    if validated is not None:
+                        validated.put((text, results[text]))
     recovered = 0
-    for text in texts:
+    for text in retry:
         if cancel is not None and cancel.is_set():
             raise InterruptedError("Tradução cancelada.")
         response = _normalize_single_response(request(text))
@@ -249,7 +257,7 @@ def _translate_batch(texts: list[str], timeout: int, cancel: threading.Event | N
         recovered += 1
         if validated is not None:
             validated.put((text, results[text]))
-    return results, requests, len(texts) > 1, recovered
+    return results, requests, len(retry) if len(texts) > 1 else 0, recovered
 
 
 def _needs_translation(text: str) -> bool:
@@ -287,6 +295,7 @@ class _Progress:
     lines: list[str]
     first_line: dict[str, int]
     occurrences: Counter[str]
+    provider: str = GOOGLE_JSON
     completed: dict[str, str] = field(default_factory=dict)
     completed_occurrences: int = 0
     elapsed: float = 0.0
@@ -296,7 +305,7 @@ class _Progress:
     warnings: list[str] = field(default_factory=list)
 
     @classmethod
-    def load(cls, source: Path, scope: str) -> _Progress:
+    def load(cls, source: Path, scope: str, provider: str = GOOGLE_JSON, *, require_scope: bool = False) -> _Progress:
         original = source.read_bytes()
         lines = original.decode("utf-8-sig").splitlines(keepends=True)
         if not any(HEADER_RE.fullmatch(line.strip()) for line in lines):
@@ -308,12 +317,15 @@ class _Progress:
             if _needs_translation(text):
                 first_line.setdefault(text, index)
                 occurrences[text] += 1
-        state = cls(source, scope, hashlib.sha256(original).hexdigest(), _export_fingerprint(source), lines, first_line, occurrences)
-        checkpoint = checkpoint_path_for(source)
+        state = cls(source, scope, hashlib.sha256(original).hexdigest(), _export_fingerprint(source), lines, first_line, occurrences, provider=provider)
+        checkpoint = checkpoint_path_for(source, provider)
         if not checkpoint.exists():
             return state
         try:
-            state._restore(json.loads(checkpoint.read_text(encoding="utf-8")))
+            saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+            if require_scope and isinstance(saved, dict) and "version" not in saved:
+                raise _CheckpointConflict("O progresso antigo não identifica o projeto")
+            state._restore(saved)
         except _CheckpointConflict:
             raise
         except (ValueError, TypeError, OverflowError) as exc:
@@ -321,8 +333,10 @@ class _Progress:
         return state
 
     def _restore(self, saved: object) -> None:
-        if not isinstance(saved, dict) or saved.get("source_sha256") != self.digest or saved.get("provider") != GOOGLE_JSON:
+        if not isinstance(saved, dict) or saved.get("source_sha256") != self.digest or saved.get("provider") != self.provider:
             raise _CheckpointConflict("O progresso salvo não corresponde a este TXT")
+        if "version" not in saved and self.provider != GOOGLE_JSON:
+            raise _CheckpointConflict("A versão do progresso salvo não é compatível")
         if "version" in saved:
             if saved["version"] != 2:
                 raise _CheckpointConflict("A versão do progresso salvo não é compatível")
@@ -390,14 +404,14 @@ class _Progress:
             "source_sha256": self.digest,
             "export_fingerprint": self.fingerprint,
             "source_scope": self.scope,
-            "provider": GOOGLE_JSON,
+            "provider": self.provider,
             "completed": {str(self.first_line[text]): result for text, result in self.completed.items()},
             "elapsed_seconds": elapsed,
             "previous_time_unknown": self.previous_time_unknown,
             "blocked_until": self.blocked_until,
             "manual": self.manual,
         }
-        _write_atomic(checkpoint_path_for(self.source), json.dumps(payload, ensure_ascii=False))
+        _write_atomic(checkpoint_path_for(self.source, self.provider), json.dumps(payload, ensure_ascii=False))
 
     def pending(self) -> list[str]:
         return [text for text in self.first_line if text not in self.completed]
@@ -410,13 +424,13 @@ class _Progress:
         self.assert_current()
         if self.pending():
             raise ValueError("Ainda há falas pendentes.")
-        output = output_path_for(self.source)
+        output = output_path_for(self.source, self.provider)
         contents = []
         for line in self.lines:
             text = line.rstrip("\r\n")
             contents.append(self.completed.get(text, text) + line[len(text):])
         _write_atomic(output, "".join(contents), encoding="utf-8-sig")
-        checkpoint_path_for(self.source).unlink(missing_ok=True)
+        checkpoint_path_for(self.source, self.provider).unlink(missing_ok=True)
         return output
 
 
@@ -424,9 +438,9 @@ def _manual_header(token: str, index: int) -> str:
     return f"=== ARQUIVO_{token}{index:08d} ==="
 
 
-def export_pending_renpy(source: Path, *, scope: str = "") -> JobResult:
+def export_pending_renpy(source: Path, *, scope: str = "", provider: str = GOOGLE_JSON) -> JobResult:
     try:
-        state = _Progress.load(source, scope)
+        state = _Progress.load(source, scope, provider)
         pending = state.pending()
         if not pending:
             return JobResult(False, "Não há falas pendentes para exportar.")
@@ -443,9 +457,9 @@ def export_pending_renpy(source: Path, *, scope: str = "") -> JobResult:
         return JobResult(False, f"Não foi possível exportar as pendências: {exc}")
 
 
-def import_pending_renpy(source: Path, translated: Path, *, scope: str = "") -> JobResult:
+def import_pending_renpy(source: Path, translated: Path, *, scope: str = "", provider: str = GOOGLE_JSON) -> JobResult:
     try:
-        state = _Progress.load(source, scope)
+        state = _Progress.load(source, scope, provider)
         if state.manual is None:
             return JobResult(False, "Nenhum TXT de pendências foi gerado para esta exportação.")
         token = state.manual["token"]
@@ -502,7 +516,9 @@ def _make_batches(texts: list[str], batch_size: int) -> list[list[str]]:
 @dataclass
 class _Stats:
     requests: int = 0
-    fallbacks: int = 0
+    full_retries: int = 0
+    partial_retries: int = 0
+    spared: int = 0
     recovered: int = 0
 
 
@@ -527,11 +543,15 @@ def _run_batches(state: _Progress, config: UnofficialTranslateConfig, workers: i
             done, active = wait(active, timeout=0.15, return_when=FIRST_COMPLETED)
             for future in done:
                 try:
-                    results, requests, fallback, recovered = future.result()
+                    results, requests, retried, recovered = future.result()
                     for text, result in results.items():
                         state.record(text, result)
                     stats.requests += requests
-                    stats.fallbacks += int(fallback)
+                    if retried == len(results):
+                        stats.full_retries += 1
+                    elif retried:
+                        stats.partial_retries += 1
+                        stats.spared += len(results) - retried
                     stats.recovered += recovered
                 except (OSError, ValueError, TypeError, KeyError) as exc:
                     pacer.halted.set()
@@ -680,7 +700,14 @@ def translate_renpy_unofficial(config: UnofficialTranslateConfig) -> JobResult:
         output = state.finish()
         time_label = "Tempo ativo acumulado (tempo anterior não disponível)" if state.previous_time_unknown else "Tempo ativo total"
         wait_note = f"\nEspera por limite nesta execução: {paused:.1f} s." if paused else ""
-        return JobResult(True, f"Tradução concluída: {output}\n{time_label}: {elapsed():.1f} s.{wait_note}\nRequisições de lotes concluídos: {stats.requests}; repetições reaproveitadas: {total - len(state.first_line)}; lotes refeitos individualmente: {stats.fallbacks}; falas recuperadas por trechos: {stats.recovered}.\nAs estatísticas de requisições, lotes e trechos referem-se a esta execução.", warnings=state.warnings, generated_files=[str(output)])
+        return JobResult(
+            True, f"Tradução concluída: {output}\n{time_label}: {elapsed():.1f} s.{wait_note}\n"
+            f"Requisições de lotes concluídos: {stats.requests}; repetições reaproveitadas: {total - len(state.first_line)}; "
+            f"lotes refeitos individualmente: {stats.full_retries}; lotes com reenvio parcial: {stats.partial_retries}; "
+            f"reenvios individuais evitados: {stats.spared}; falas recuperadas por trechos: {stats.recovered}.\n"
+            "As estatísticas de requisições, lotes e trechos referem-se a esta execução.",
+            warnings=state.warnings, generated_files=[str(output)],
+        )
     except _CheckpointConflict as exc:
         return _checkpoint_conflict(checkpoint, str(exc))
     except TranslationCancelled:

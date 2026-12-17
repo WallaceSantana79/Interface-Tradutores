@@ -5,6 +5,7 @@ import json
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QFile, QFileInfo, QObject, QProcess, QSettings, QThread, QTimer, Signal, Slot, Qt, QUrl, QSize, QRect
@@ -53,7 +54,12 @@ from translator_core.renpy_core import (
 from translator_core.orchestrator import exportar, importar, pre_validar_importacao, engine_workspace_dir, translation_filename_for_engine
 from translator_core.text_parts import split_text_file, merge_parts_into_target, MANIFEST_FILENAME
 from translator_core.local_translate import LocalTranslateConfig, translate_document_local, DEFAULT_MODEL
+from translator_core.argos_translate import ArgosTranslateConfig, MODEL_ID, model_ready, translate_renpy_argos
+from translator_core.chrome_translate import ChromeTranslateConfig, translate_renpy_chrome
+from translator_core.models import JobResult
 from translator_core.unofficial_translate import (
+    ARGOS_LOCAL,
+    CHROME_LOCAL,
     GOOGLE_JSON,
     UnofficialTranslateConfig,
     checkpoint_path_for,
@@ -79,6 +85,7 @@ PAGE_EXPORT = 2
 PAGE_TRANSLATE = 3
 PAGE_IMPORT = 4
 PAGE_SETTINGS = 6
+CHECKPOINT_PROVIDERS = (GOOGLE_JSON, ARGOS_LOCAL, CHROME_LOCAL)
 
 
 def default_unren_folder() -> Path | None:
@@ -105,6 +112,10 @@ def preview_workspace_root() -> Path:
     else:
         base = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")))
     return base / "InterfaceTradutores" / "workspace"
+
+
+def argos_model_path() -> Path:
+    return preview_workspace_root().parent / "models" / "argos" / MODEL_ID
 
 
 def scan_game_folders(folders: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
@@ -209,6 +220,65 @@ class LocalTranslationWorker(QObject):
         except Exception as exc:
             from translator_core.models import JobResult
             result = JobResult(False, f"Falha na tradução local: {exc}")
+        self.finished.emit(result)
+
+
+class ArgosTranslationWorker(QObject):
+    finished = Signal(object)
+    progress = Signal(int, int)
+    download = Signal(int, int)
+
+    def __init__(self, config: ArgosTranslateConfig) -> None:
+        super().__init__()
+        self.config = config
+
+    def run(self) -> None:
+        def throttle(signal):
+            last_update = float("-inf")
+
+            def report(done: int, total: int) -> None:
+                nonlocal last_update
+                now = time.monotonic()
+                if not done or done == total or now - last_update >= 0.1:
+                    signal.emit(done, total)
+                    last_update = now
+            return report
+
+        try:
+            result = translate_renpy_argos(replace(
+                self.config, progress_callback=throttle(self.progress),
+                download_callback=throttle(self.download),
+            ))
+        except Exception as exc:
+            result = JobResult(False, f"Falha na tradução Argos: {exc}")
+        self.finished.emit(result)
+
+
+class ChromeTranslationWorker(QObject):
+    finished = Signal(object)
+    progress = Signal(int, int)
+    setup = Signal(int)
+
+    def __init__(self, config: ChromeTranslateConfig) -> None:
+        super().__init__()
+        self.config = config
+
+    def run(self) -> None:
+        last_progress = float("-inf")
+
+        def report(done: int, total: int) -> None:
+            nonlocal last_progress
+            now = time.monotonic()
+            if done == total or now - last_progress >= 0.1:
+                self.progress.emit(done, total)
+                last_progress = now
+
+        try:
+            result = translate_renpy_chrome(replace(
+                self.config, progress_callback=report, setup_callback=self.setup.emit,
+            ))
+        except Exception as exc:
+            result = JobResult(False, f"Falha na tradução Chrome: {exc}")
         self.finished.emit(result)
 
 
@@ -460,6 +530,7 @@ class MainWindow(QMainWindow):
         self.translation_thread: QThread | None = None
         self.lint_process: QProcess | None = None
         self.translation_cancel = threading.Event()
+        self.import_after_translation = False
         self.automatic_flow = False
         self.generated_path: Path | None = None
         self.export_project: str | None = None
@@ -914,6 +985,8 @@ class MainWindow(QMainWindow):
         self.translation_provider = QComboBox()
         self.translation_provider.addItem("Ollama (local)", "ollama")
         self.translation_provider.addItem("Google não oficial (experimental)", GOOGLE_JSON)
+        self.translation_provider.addItem("Argos (local, experimental)", ARGOS_LOCAL)
+        self.translation_provider.addItem("Chrome Translator (local, experimental)", CHROME_LOCAL)
         saved_provider = str(self.settings.value("translation/provider", "ollama"))
         if saved_provider == "google-mobile":
             saved_provider = GOOGLE_JSON
@@ -945,6 +1018,27 @@ class MainWindow(QMainWindow):
         self.google_economy_check.setToolTip("Usa um lote por vez e aguarda pelo menos um segundo entre requisições. Não garante evitar limites.")
         online_layout.addWidget(self.google_economy_check)
         self.provider_details.addWidget(online_panel)
+        argos_panel = QWidget()
+        argos_layout = QVBoxLayout(argos_panel)
+        argos_layout.setContentsMargins(0, 0, 0, 0)
+        argos_hint = QLabel("Somente Ren'Py, inglês → português brasileiro. Após baixar o modelo, roda na CPU sem enviar as falas pela internet.")
+        argos_hint.setObjectName("muted")
+        argos_hint.setWordWrap(True)
+        argos_layout.addWidget(argos_hint)
+        self.argos_reuse_google = QCheckBox("Aproveitar as falas já validadas no progresso do Google")
+        self.argos_reuse_google.setChecked(True)
+        self.argos_reuse_google.setToolTip("Usa somente o progresso desta exportação, sem alterá-lo.")
+        self.argos_reuse_google.setEnabled(False)
+        argos_layout.addWidget(self.argos_reuse_google)
+        self.provider_details.addWidget(argos_panel)
+        chrome_panel = QWidget()
+        chrome_layout = QVBoxLayout(chrome_panel)
+        chrome_layout.setContentsMargins(0, 0, 0, 0)
+        chrome_hint = QLabel("Somente Ren'Py, inglês → português. Requer o Google Chrome instalado e atualizado. O app usa um perfil separado e a tradução roda no navegador, sem enviar as falas.")
+        chrome_hint.setObjectName("muted")
+        chrome_hint.setWordWrap(True)
+        chrome_layout.addWidget(chrome_hint)
+        self.provider_details.addWidget(chrome_panel)
         layout.addWidget(self.provider_details)
         self.translation_provider.currentIndexChanged.connect(self.update_translation_provider)
         self.update_translation_provider()
@@ -1043,7 +1137,13 @@ class MainWindow(QMainWindow):
         provider = self.translation_provider.currentData()
         self.settings.setValue("translation/provider", provider)
         self.ollama_model.setEnabled(provider == "ollama")
-        self.provider_details.setCurrentIndex(0 if provider == "ollama" else 1)
+        self.provider_details.setCurrentIndex({GOOGLE_JSON: 1, ARGOS_LOCAL: 2, CHROME_LOCAL: 3}.get(provider, 0))
+        if hasattr(self, "restore_translation_button"):
+            self.update_translation_recovery()
+
+    def _recovery_provider(self) -> str:
+        provider = self.translation_provider.currentData()
+        return provider if provider in CHECKPOINT_PROVIDERS else GOOGLE_JSON
 
     def _translation_scope(self) -> str:
         if not self.export_project:
@@ -1052,8 +1152,9 @@ class MainWindow(QMainWindow):
 
     def update_translation_recovery(self) -> None:
         busy = any((self.export_thread, self.import_thread, self.translation_thread, self.lint_process))
-        has_progress = bool(self.generated_path and getattr(self, "export_engine", None) == "renpy"
-                            and checkpoint_path_for(self.generated_path).is_file())
+        renpy_export = self.generated_path and getattr(self, "export_engine", None) == "renpy"
+        has_progress = bool(renpy_export and checkpoint_path_for(self.generated_path, self._recovery_provider()).is_file())
+        self.argos_reuse_google.setEnabled(not busy and bool(renpy_export and checkpoint_path_for(self.generated_path).is_file()))
         self.restore_translation_button.setEnabled(not busy and not self.generated_path and bool(self.settings.value("translation/last_renpy_export")))
         self.export_pending_button.setEnabled(not busy and has_progress)
         self.import_pending_button.setEnabled(not busy and has_progress)
@@ -1066,7 +1167,11 @@ class MainWindow(QMainWindow):
             project, language = json.loads(str(self.settings.value("translation/last_renpy_export", "[]")))
             if not isinstance(project, str) or not project or not isinstance(language, str) or not language:
                 raise ValueError
-            if not Path(project).is_dir() or not source.is_file() or not checkpoint_path_for(source).is_file():
+            if not Path(project).is_dir() or not source.is_file():
+                raise ValueError
+            provider = next((candidate for candidate in (self._recovery_provider(), *CHECKPOINT_PROVIDERS)
+                             if checkpoint_path_for(source, candidate).is_file()), None)
+            if provider is None:
                 raise ValueError
         except (TypeError, ValueError):
             QMessageBox.warning(self, "Exportação salva", "Não encontrei o projeto, o TXT ou o progresso salvo. Selecione o jogo e exporte novamente.")
@@ -1077,16 +1182,16 @@ class MainWindow(QMainWindow):
         self.generated_path = source
         self.translated_input.clear()
         self.automatic_flow = False
-        self.translation_provider.setCurrentIndex(self.translation_provider.findData(GOOGLE_JSON))
-        self.translation_status.setText("Exportação recuperada. Retome com o Google ou trabalhe só com as falas pendentes.")
+        self.translation_provider.setCurrentIndex(self.translation_provider.findData(provider))
+        self.translation_status.setText("Exportação recuperada. Retome com o serviço selecionado ou trabalhe só com as falas pendentes.")
         self.show_page(PAGE_TRANSLATE)
 
     def _source_for_pending(self) -> Path | None:
         if any((self.export_thread, self.import_thread, self.translation_thread, self.lint_process)):
             QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar ou cancele a tradução para gerenciar as pendências.")
             return None
-        if not self.generated_path or getattr(self, "export_engine", None) != "renpy" or not checkpoint_path_for(self.generated_path).is_file():
-            QMessageBox.warning(self, "Pendências", "Não há progresso do Google salvo para a exportação atual.")
+        if not self.generated_path or getattr(self, "export_engine", None) != "renpy" or not checkpoint_path_for(self.generated_path, self._recovery_provider()).is_file():
+            QMessageBox.warning(self, "Pendências", "Não há progresso salvo para este serviço na exportação atual.")
             return None
         return self.generated_path
 
@@ -1094,7 +1199,7 @@ class MainWindow(QMainWindow):
         source = self._source_for_pending()
         if source is None:
             return
-        result = export_pending_renpy(source, scope=self._translation_scope())
+        result = export_pending_renpy(source, scope=self._translation_scope(), provider=self._recovery_provider())
         self.translation_status.setText(result.message)
         if result.success:
             self.pending_translation_folder = str(source.parent)
@@ -1109,10 +1214,11 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "Selecione o TXT de pendências traduzidas", getattr(self, "pending_translation_folder", str(source.parent)), "Arquivos de texto (*.txt)")
         if not path:
             return
-        destination = output_path_for(source)
+        provider = self._recovery_provider()
+        destination = output_path_for(source, provider)
         if destination.exists() and QMessageBox.question(self, "TXT existente", f"Substituir {destination.name} somente se as pendências passarem na validação?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
-        result = import_pending_renpy(source, Path(path), scope=self._translation_scope())
+        result = import_pending_renpy(source, Path(path), scope=self._translation_scope(), provider=provider)
         self.translation_status.setText(result.message)
         if result.success:
             self.automatic_flow = False
@@ -1134,26 +1240,46 @@ class MainWindow(QMainWindow):
         if provider == "ollama" and not model:
             QMessageBox.warning(self, "Tradução local", "Informe o nome do modelo Ollama.")
             return
-        if provider == GOOGLE_JSON:
+        if provider in CHECKPOINT_PROVIDERS:
             if self.export_engine != "renpy":
                 self.automatic_flow = False
-                QMessageBox.warning(self, "Tradução experimental", "O Google não oficial está disponível apenas para exportações Ren'Py.")
+                QMessageBox.warning(self, "Tradução experimental", "O serviço selecionado está disponível apenas para exportações Ren'Py.")
                 return
+        if provider == GOOGLE_JSON:
             warning = ("As falas serão enviadas pela internet ao Google por um serviço não oficial, sem garantia de funcionamento ou ausência de limites. "
                        "Não envie conteúdo que você não queira compartilhar. Erros podem exigir revisão manual.\n\nContinuar?")
             if QMessageBox.question(self, "Google não oficial", warning, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 self.automatic_flow = False
                 return
-            destination = output_path_for(self.generated_path)
+        if provider in CHECKPOINT_PROVIDERS:
+            destination = output_path_for(self.generated_path, provider)
             if destination.exists() and QMessageBox.question(self, "TXT existente", f"Uma tradução já existe em:\n{destination}\n\nSubstituí-la somente após a nova tradução terminar?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 self.automatic_flow = False
                 return
-        else:
+        if provider == "ollama":
             self.settings.setValue("ollama/model", model)
+        if provider == ARGOS_LOCAL:
+            reuse_google = self.argos_reuse_google.isEnabled() and self.argos_reuse_google.isChecked()
+            allow_download = not model_ready(argos_model_path())
+            if allow_download and QMessageBox.question(
+                self, "Modelo Argos", "Baixar o modelo inglês → português brasileiro (aprox. 66 MB)? "
+                "Somente o modelo é baixado; nenhuma fala será enviada. Depois, a tradução funciona offline.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                self.automatic_flow = False
+                return
+            self.active_argos_config = ArgosTranslateConfig(
+                self.generated_path, argos_model_path(), self.translation_cancel,
+                source_scope=self._translation_scope(), reuse_google=reuse_google, allow_download=allow_download,
+            )
         self._launch_translation(provider, model)
 
     def _launch_translation(self, provider: str, model: str) -> None:
         self.active_translation_provider = provider
+        self.import_after_translation = False
+        if provider == CHROME_LOCAL and self.translated_input.text() == str(self.generated_path):
+            # The original export is not the result of this translation.
+            self.translated_input.clear()
         self.translation_cancel.clear()
         self.translate_button.setEnabled(False)
         self.export_button.setEnabled(False)
@@ -1162,7 +1288,21 @@ class MainWindow(QMainWindow):
         self.cancel_translate_button.setEnabled(True)
         self.translation_status.setText("Traduzindo. Aguarde...")
         self.translation_thread = QThread(self)
-        self.translation_worker = UnofficialTranslationWorker(self.generated_path, self.translation_cancel, self.google_economy_check.isChecked(), self._translation_scope()) if provider == GOOGLE_JSON else LocalTranslationWorker(self.generated_path, model, self.translation_cancel)
+        if provider == GOOGLE_JSON:
+            self.translation_worker = UnofficialTranslationWorker(
+                self.generated_path, self.translation_cancel, self.google_economy_check.isChecked(), self._translation_scope(),
+            )
+        elif provider == ARGOS_LOCAL:
+            self.translation_worker = ArgosTranslationWorker(self.active_argos_config)
+            self.translation_worker.download.connect(self.update_argos_download, Qt.QueuedConnection)
+        elif provider == CHROME_LOCAL:
+            self.translation_worker = ChromeTranslationWorker(ChromeTranslateConfig(
+                self.generated_path, preview_workspace_root().parent / "chrome-translator-profile",
+                self.translation_cancel, source_scope=self._translation_scope(),
+            ))
+            self.translation_worker.setup.connect(self.update_chrome_setup, Qt.QueuedConnection)
+        else:
+            self.translation_worker = LocalTranslationWorker(self.generated_path, model, self.translation_cancel)
         self.translation_worker.moveToThread(self.translation_thread)
         self.translation_thread.started.connect(self.translation_worker.run)
         self.translation_worker.progress.connect(self.update_translation_progress, Qt.QueuedConnection)
@@ -1180,6 +1320,9 @@ class MainWindow(QMainWindow):
     def translation_worker_stopped(self) -> None:
         self.translation_thread = None
         self.update_translation_recovery()
+        if self.import_after_translation:
+            self.import_after_translation = False
+            QTimer.singleShot(0, self.start_import)
 
     def cancel_local_translation(self) -> None:
         self.translation_cancel.set()
@@ -1188,7 +1331,7 @@ class MainWindow(QMainWindow):
     @Slot(int, int)
     def update_translation_progress(self, done: int, total: int) -> None:
         if not self.translation_cancel.is_set():
-            unit = "falas" if getattr(self, "active_translation_provider", None) == GOOGLE_JSON else "linhas"
+            unit = "falas" if getattr(self, "active_translation_provider", None) in CHECKPOINT_PROVIDERS else "linhas"
             self.translation_status.setText(f"Traduzindo: {done}/{total} {unit}")
 
     @Slot(int)
@@ -1198,6 +1341,17 @@ class MainWindow(QMainWindow):
                 f"Google pausado por limite (HTTP 429). Retomada em {seconds} s, em ritmo reduzido. "
                 "Cancele se preferir exportar só as falas pendentes."
             )
+
+    @Slot(int, int)
+    def update_argos_download(self, done: int, total: int) -> None:
+        if not self.translation_cancel.is_set():
+            self.translation_status.setText(f"Baixando o modelo Argos: {done * 100 // total}%.")
+
+    @Slot(int)
+    def update_chrome_setup(self, percent: int) -> None:
+        if not self.translation_cancel.is_set():
+            progress = f" ({percent}%)" if percent >= 0 else ""
+            self.translation_status.setText(f"Preparando o modelo local do Chrome{progress}.")
 
     @Slot(object)
     def local_translation_complete(self, result: object) -> None:
@@ -1210,14 +1364,29 @@ class MainWindow(QMainWindow):
         if result.success and result.generated_files:
             self.translated_input.setText(result.generated_files[0])
             if self.automatic_flow:
-                self.translation_thread.finished.connect(lambda: QTimer.singleShot(0, self.start_import))
+                provider = getattr(self, "active_translation_provider", None)
+                if provider in (ARGOS_LOCAL, CHROME_LOCAL):
+                    answer = QMessageBox.question(
+                        self, "Tradução local concluída",
+                        "\n".join([result.message, *result.warnings]) +
+                        "\n\nContinuar para a importação? Se escolher Não, o TXT fica selecionado para revisão.",
+                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                    )
+                    if answer != QMessageBox.Yes:
+                        self.automatic_flow = False
+                        self.update_translation_recovery()
+                        return
+                if self.translation_thread is None:
+                    QTimer.singleShot(0, self.start_import)
+                else:
+                    self.import_after_translation = True
             else:
-                QMessageBox.information(self, "Tradução", result.message + "\n\nO TXT traduzido foi selecionado na tela Importar.")
+                QMessageBox.information(self, "Tradução", "\n".join([result.message, *result.warnings]) + "\n\nO TXT traduzido foi selecionado na tela Importar.")
         elif not result.success:
             if result.report and result.report.get("kind") == "checkpoint_conflict" and self.generated_path:
                 source = self.generated_path
-                destination = output_path_for(source)
-                expected = destination.with_suffix(destination.suffix + ".checkpoint.json")
+                provider = getattr(self, "active_translation_provider", GOOGLE_JSON)
+                expected = checkpoint_path_for(source, provider)
                 if Path(str(result.report.get("checkpoint", ""))) == expected:
                     answer = QMessageBox.question(
                         self, "Progresso de outra tradução",
@@ -1237,7 +1406,7 @@ class MainWindow(QMainWindow):
                             if self.translation_thread is not None:
                                 QTimer.singleShot(100, restart_when_ready)
                             elif self.generated_path == source and source.is_file():
-                                self._launch_translation(GOOGLE_JSON, "")
+                                self._launch_translation(provider, "")
                             else:
                                 self.automatic_flow = False
                                 self.translation_status.setText("O TXT selecionado mudou; inicie a tradução novamente.")
@@ -1874,6 +2043,9 @@ class MainWindow(QMainWindow):
     def start_automatic_flow(self) -> None:
         if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None or self.lint_process is not None:
             QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar.")
+            return
+        if self.translation_provider.currentData() in (ARGOS_LOCAL, CHROME_LOCAL) and self.engine_combo.currentData() != "renpy":
+            QMessageBox.warning(self, "Tradução local", "O motor selecionado está disponível apenas para exportações Ren'Py.")
             return
         if QMessageBox.question(self, "Fluxo automático", "Exportar, traduzir com o serviço selecionado e importar no jogo? A pré-validação será exibida se houver alertas.", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return

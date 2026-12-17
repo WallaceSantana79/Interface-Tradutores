@@ -1,2 +1,4 @@
 pyinstaller>=6.0
 PySide6>=6.8
+-r requirements-argos.txt
+playwright==1.59.0

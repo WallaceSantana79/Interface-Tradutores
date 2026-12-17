@@ -20,6 +20,98 @@ except ImportError:
 
 @unittest.skipIf(QApplication is None, "PySide6 não instalado")
 class PreviewExportTests(unittest.TestCase):
+    def test_chrome_mode_is_separate_and_does_not_prompt_to_send_text(self) -> None:
+        from translator_core.unofficial_translate import CHROME_LOCAL, checkpoint_path_for
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            settings = QSettings(str(Path(tmp) / "settings.ini"), QSettings.IniFormat)
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp, "INTERFACE_TRADUTORES_MEMORY_DIR": tmp}), patch("qt_preview.QSettings", return_value=settings):
+                window = MainWindow()
+                try:
+                    source = Path(tmp) / "all_translations.txt"
+                    source.write_text("=== ARQUIVO_000 ===\nHello\n", encoding="ascii")
+                    window.generated_path = source
+                    window.export_engine = "renpy"
+                    checkpoint_path_for(source).write_text("google", encoding="ascii")
+                    window.translation_provider.setCurrentIndex(window.translation_provider.findData(CHROME_LOCAL))
+                    self.assertEqual(window.provider_details.currentIndex(), 3)
+                    self.assertFalse(window.export_pending_button.isEnabled())
+                    checkpoint_path_for(source, CHROME_LOCAL).write_text("chrome", encoding="ascii")
+                    window.update_translation_recovery()
+                    self.assertTrue(window.export_pending_button.isEnabled())
+                    with patch("qt_preview.QMessageBox.question") as question, patch.object(window, "_launch_translation") as launch:
+                        window.start_local_translation()
+                        question.assert_not_called()
+                        self.assertEqual(launch.call_args.args[0], CHROME_LOCAL)
+                finally:
+                    window.close()
+                    app.processEvents()
+
+    def test_argos_automatic_flow_allows_review_before_import(self) -> None:
+        from translator_core.models import JobResult
+        from translator_core.unofficial_translate import ARGOS_LOCAL
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            settings = QSettings(str(Path(tmp) / "settings.ini"), QSettings.IniFormat)
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp, "INTERFACE_TRADUTORES_MEMORY_DIR": tmp}), patch("qt_preview.QSettings", return_value=settings):
+                window = MainWindow()
+                try:
+                    window.active_translation_provider = ARGOS_LOCAL
+                    result = JobResult(True, "Tradução concluída.", generated_files=["translated.argos_ptbr.txt"])
+                    with patch.object(window, "start_import") as start_import:
+                        window.automatic_flow = True
+                        with patch("qt_preview.QMessageBox.question", return_value=QMessageBox.No):
+                            window.local_translation_complete(result)
+                        app.processEvents()
+                        start_import.assert_not_called()
+                        self.assertFalse(window.automatic_flow)
+                        self.assertEqual(window.translated_input.text(), result.generated_files[0])
+                        window.automatic_flow = True
+                        window.translation_thread = QThread(window)
+                        with patch("qt_preview.QMessageBox.question", return_value=QMessageBox.Yes):
+                            window.local_translation_complete(result)
+                        start_import.assert_not_called()
+                        window.translation_worker_stopped()
+                        app.processEvents()
+                        start_import.assert_called_once()
+                finally:
+                    window.close()
+                    app.processEvents()
+
+    def test_argos_requires_model_download_consent_and_keeps_google_progress(self) -> None:
+        from translator_core.unofficial_translate import ARGOS_LOCAL, checkpoint_path_for
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            settings = QSettings(str(Path(tmp) / "settings.ini"), QSettings.IniFormat)
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp, "INTERFACE_TRADUTORES_MEMORY_DIR": tmp}), patch("qt_preview.QSettings", return_value=settings):
+                window = MainWindow()
+                try:
+                    source = Path(tmp) / "all_translations.txt"
+                    source.write_text("=== ARQUIVO_000 ===\nHello\n", encoding="utf-8")
+                    google = checkpoint_path_for(source)
+                    google.write_text("google", encoding="utf-8")
+                    window.generated_path = source
+                    window.export_engine = "renpy"
+                    window.translation_provider.setCurrentIndex(window.translation_provider.findData(ARGOS_LOCAL))
+                    self.assertEqual(window.provider_details.currentIndex(), 2)
+                    self.assertTrue(window.argos_reuse_google.isEnabled())
+                    self.assertFalse(window.export_pending_button.isEnabled())
+                    with patch("qt_preview.QMessageBox.question", return_value=QMessageBox.No), patch.object(window, "_launch_translation") as launch:
+                        window.start_local_translation()
+                        launch.assert_not_called()
+                    with patch("qt_preview.QMessageBox.question", return_value=QMessageBox.Yes), patch.object(window, "_launch_translation") as launch:
+                        window.start_local_translation()
+                        self.assertEqual(launch.call_args.args[0], ARGOS_LOCAL)
+                        self.assertTrue(window.active_argos_config.reuse_google)
+                        self.assertTrue(window.active_argos_config.allow_download)
+                    self.assertEqual(google.read_text(encoding="utf-8"), "google")
+                finally:
+                    window.close()
+                    app.processEvents()
+
     def test_restore_export_and_merge_pending_without_writing_to_game(self) -> None:
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:

@@ -71,6 +71,7 @@ from translator_core.unofficial_translate import (
     translate_renpy_unofficial,
 )
 from translator_core.user_paths import downloads_directory
+from translator_core.rpgm_core import SAFE_EXPORT_FILENAME as RPGM_SAFE_EXPORT, detectar_versao_rpgm
 from translator_core.unity_core import detectar_tabelas_idioma_unity, set_unity_selected_table_for_project
 from translator_core.renpy_core import expected_new_counts_from_plan
 from translator_core.renpy_review import list_backups, list_history, record_history, restore_backup
@@ -90,9 +91,11 @@ PAGE_PROJECT = 1
 PAGE_EXPORT = 2
 PAGE_TRANSLATE = 3
 PAGE_IMPORT = 4
+PAGE_MEMORY = 5
 PAGE_SETTINGS = 6
 PAGE_REVIEW = 7
 CHECKPOINT_PROVIDERS = (GOOGLE_JSON, ARGOS_LOCAL, CHROME_LOCAL)
+ENGINE_PROVIDERS = {"renpy": ("ollama", *CHECKPOINT_PROVIDERS), "rpgm": (ARGOS_LOCAL,), "unity": ("ollama",)}
 
 
 def default_unren_folder() -> Path | None:
@@ -191,7 +194,9 @@ class ExportWorker(QObject):
 
     def run(self) -> None:
         try:
-            result = exportar(self.engine, self.project, preview_workspace_root(), use_translation_memory=self.reuse, renpy_language=self.language, allow_identity_conflict=self.allow_identity_conflict, renpy_excluded_folders=self.excluded_folders)
+            result = exportar(self.engine, self.project, preview_workspace_root(), use_translation_memory=self.reuse,
+                              renpy_language=self.language, allow_identity_conflict=self.allow_identity_conflict,
+                              renpy_excluded_folders=self.excluded_folders, rpgm_safe_only=self.engine == "rpgm")
         except Exception as exc:
             from translator_core.models import JobResult
             result = JobResult(False, f"Falha na exportação: {exc}")
@@ -201,14 +206,17 @@ class ExportWorker(QObject):
 class ImportWorker(QObject):
     finished = Signal(object)
 
-    def __init__(self, engine: str, project: str, translated: str, backup: bool, language: str = "portuguese") -> None:
+    def __init__(self, engine: str, project: str, translated: str, backup: bool, language: str = "portuguese", *,
+                 rpgm_install_overlay: bool = False) -> None:
         super().__init__()
         self.engine, self.project, self.translated, self.backup = engine, project, translated, backup
         self.language = language
+        self.rpgm_install_overlay = rpgm_install_overlay
 
     def run(self) -> None:
         try:
-            result = importar(self.engine, self.project, preview_workspace_root(), self.translated, self.backup, renpy_language=self.language)
+            result = importar(self.engine, self.project, preview_workspace_root(), self.translated, self.backup,
+                              renpy_language=self.language, rpgm_install_overlay=self.rpgm_install_overlay)
         except Exception as exc:
             from translator_core.models import JobResult
             result = JobResult(False, f"Falha na importação: {exc}")
@@ -566,6 +574,9 @@ class MainWindow(QMainWindow):
         self.automatic_flow = False
         self.generated_path: Path | None = None
         self.export_project: str | None = None
+        self.export_engine: str | None = None
+        self.export_language = "portuguese"
+        self.last_import_scope: str | None = None
         self.game_process = None
         self.game_project: Path | None = None
         self.game_started_at = 0.0
@@ -623,8 +634,6 @@ class MainWindow(QMainWindow):
             self.nav_buttons.append(button)
             self.stack.addWidget(page)
         sidebar_layout.insertWidget(sidebar_layout.indexOf(self.nav_buttons[5]), self.nav_buttons[PAGE_REVIEW])
-        self.engine_combo.currentIndexChanged.connect(self.refresh_review_navigation)
-        self.refresh_review_navigation()
         sidebar_layout.addStretch()
         preview_note = QLabel("Ren'Py · RPG Maker · Unity")
         preview_note.setObjectName("muted")
@@ -651,6 +660,9 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(topbar)
         content_layout.addWidget(self.stack, 1)
         layout.addWidget(content, 1)
+        self.engine_combo.currentIndexChanged.connect(self.refresh_engine_workflow)
+        self.project_input.textChanged.connect(self.refresh_export_context)
+        self.refresh_engine_workflow()
         self.show_page(0)
 
     def _page_shell(self, title: str, subtitle: str) -> tuple[QWidget, QVBoxLayout]:
@@ -668,10 +680,7 @@ class MainWindow(QMainWindow):
         return page, layout
 
     def _build_overview_page(self) -> QWidget:
-        page, layout = self._page_shell(
-            "Seu estúdio de tradução.",
-            "Uma nova interface PySide6 está sendo migrada em paralelo para preservar o fluxo estável atual.",
-        )
+        page, layout = self._page_shell("Seu estúdio de tradução.", "Escolha um jogo da biblioteca para começar.")
         grid = QGridLayout()
         grid.setHorizontalSpacing(14)
         grid.setVerticalSpacing(14)
@@ -805,7 +814,11 @@ class MainWindow(QMainWindow):
                 continue
             path = Path(entry["path"])
             engine = str(entry.get("engine", "renpy"))
-            version = detectar_versao_renpy(path) if engine == "renpy" and path.is_dir() else None
+            version = None
+            if engine == "renpy" and path.is_dir():
+                version = detectar_versao_renpy(path)
+            elif engine == "rpgm" and path.is_dir():
+                version = detectar_versao_rpgm(path)
             memory = (translation_memory_root() / f"{_memory_game_key(path)}.json").is_file() if engine == "renpy" else False
             status = "Traduzido neste app" if entry.get("translated") else "Tradução não confirmada"
             item = QListWidgetItem(path.name)
@@ -904,10 +917,6 @@ class MainWindow(QMainWindow):
         detect_tables.clicked.connect(self.detect_unity_tables)
         unity_layout.addWidget(detect_tables, alignment=Qt.AlignLeft)
         layout.addWidget(self.unity_controls)
-        self.unity_controls.setVisible(self.engine_combo.currentData() == "unity")
-        self.engine_combo.currentIndexChanged.connect(
-            lambda: self.unity_controls.setVisible(self.engine_combo.currentData() == "unity")
-        )
         layout.addWidget(QLabel("Pasta do projeto"))
         row = QHBoxLayout()
         self.project_input = ProjectPathInput()
@@ -918,51 +927,57 @@ class MainWindow(QMainWindow):
         browse.clicked.connect(self.pick_project)
         row.addWidget(browse)
         layout.addLayout(row)
+        self.project_folder_button = QPushButton("Abrir pasta do projeto")
+        self.project_folder_button.clicked.connect(self.open_project_folder)
+        layout.addWidget(self.project_folder_button, alignment=Qt.AlignLeft)
+        self.renpy_controls = QWidget()
+        renpy_layout = QVBoxLayout(self.renpy_controls)
+        renpy_layout.setContentsMargins(0, 0, 0, 0)
         guide = QLabel("Para gerar os arquivos de tradução: abra o launcher Ren'Py, selecione o jogo e use Generate Translations. Informe o mesmo nome configurado neste aplicativo (padrão: portuguese). O launcher criará a pasta em game/tl/.")
         guide.setWordWrap(True)
-        layout.addWidget(guide)
+        renpy_layout.addWidget(guide)
         prep = QHBoxLayout()
         for label, action in (("Detectar versão Ren'Py", self.detect_renpy_version), ("Executar UnRen", self.run_unren_folder), ("Abrir launcher Ren'Py", self.open_renpy_launcher)):
             button = QPushButton(label)
             button.clicked.connect(action)
             prep.addWidget(button)
-        layout.addLayout(prep)
+        renpy_layout.addLayout(prep)
         self.preparation_status = QLabel("Preparação Ren'Py: selecione o projeto.")
         self.preparation_status.setObjectName("muted")
         self.preparation_status.setWordWrap(True)
-        layout.addWidget(self.preparation_status)
+        renpy_layout.addWidget(self.preparation_status)
         game_actions = QHBoxLayout()
-        for label, action in (("Abrir jogo para preparação", self.open_game_for_preparation), ("Abrir pasta do projeto", self.open_project_folder), ("Launcher manual", self.open_manual_launcher)):
+        for label, action in (("Abrir jogo para preparação", self.open_game_for_preparation), ("Launcher manual", self.open_manual_launcher)):
             button = QPushButton(label)
             button.clicked.connect(action)
             game_actions.addWidget(button)
         game_actions.addStretch()
-        layout.addLayout(game_actions)
+        renpy_layout.addLayout(game_actions)
         self.renpy_mods_button = QPushButton("Ferramentas Ren'Py")
         self.renpy_mods_button.setToolTip("Ativar ou desativar o URM e os desbloqueadores de galeria neste jogo")
         self.renpy_mods_button.clicked.connect(self.open_renpy_mods)
-        self.renpy_mods_button.setVisible(self.engine_combo.currentData() == "renpy")
-        self.engine_combo.currentIndexChanged.connect(
-            lambda: self.renpy_mods_button.setVisible(self.engine_combo.currentData() == "renpy")
-        )
         project_tools = QHBoxLayout()
         project_tools.addWidget(self.renpy_mods_button)
         self.renpy_diagnostics_button = QPushButton("Diagnóstico Ren'Py")
         self.renpy_diagnostics_button.setToolTip("Verificar scripts com Lint, ler logs e acessar o console do jogo")
         self.renpy_diagnostics_button.clicked.connect(self.open_renpy_diagnostics)
-        self.renpy_diagnostics_button.setVisible(self.engine_combo.currentData() == "renpy")
-        self.engine_combo.currentIndexChanged.connect(
-            lambda: self.renpy_diagnostics_button.setVisible(self.engine_combo.currentData() == "renpy")
-        )
         project_tools.addWidget(self.renpy_diagnostics_button)
         project_tools.addStretch()
-        layout.addLayout(project_tools)
+        renpy_layout.addLayout(project_tools)
+        layout.addWidget(self.renpy_controls)
+        self.engine_combo.currentIndexChanged.connect(self.refresh_project_engine_controls)
+        self.refresh_project_engine_controls()
         go = QPushButton("Continuar para exportação")
         go.setObjectName("primary")
         go.clicked.connect(lambda: self.show_page(2))
         layout.addWidget(go, alignment=Qt.AlignLeft)
         layout.addStretch()
         return page
+
+    def refresh_project_engine_controls(self) -> None:
+        engine = self.engine_combo.currentData()
+        self.renpy_controls.setVisible(engine == "renpy")
+        self.unity_controls.setVisible(engine == "unity")
 
     def _build_export_page(self) -> QWidget:
         page, layout = self._page_shell("Exportar textos", "Gere o TXT para tradução usando o projeto selecionado.")
@@ -975,6 +990,10 @@ class MainWindow(QMainWindow):
         self.reuse_check = QCheckBox("Reaproveitar traduções anteriores (Ren'Py)")
         self.reuse_check.setChecked(True)
         layout.addWidget(self.reuse_check)
+        self.rpgm_export_hint = QLabel("RPG Maker MV/MZ: exporta diálogos, escolhas e campos conhecidos. Scripts e plugins ficam intactos.")
+        self.rpgm_export_hint.setWordWrap(True)
+        self.rpgm_export_hint.setObjectName("muted")
+        layout.addWidget(self.rpgm_export_hint)
         self.folder_filter_button = QPushButton("Escolher pastas Ren'Py a ignorar")
         self.folder_filter_button.clicked.connect(self.choose_renpy_excluded_folders)
         self.folder_filter_button.setVisible(self.engine_combo.currentData() == "renpy")
@@ -1021,6 +1040,9 @@ class MainWindow(QMainWindow):
         layout.addLayout(split_row)
         self.keep_parts_check = QCheckBox("Manter partes após juntar")
         layout.addWidget(self.keep_parts_check)
+        go_import = QPushButton("Continuar para importação manual")
+        go_import.clicked.connect(lambda: self.show_page(PAGE_IMPORT))
+        layout.addWidget(go_import, alignment=Qt.AlignLeft)
         go_translate = QPushButton("Continuar para tradução automática")
         go_translate.clicked.connect(lambda: self.show_page(PAGE_TRANSLATE))
         layout.addWidget(go_translate, alignment=Qt.AlignLeft)
@@ -1073,7 +1095,7 @@ class MainWindow(QMainWindow):
         argos_panel = QWidget()
         argos_layout = QVBoxLayout(argos_panel)
         argos_layout.setContentsMargins(0, 0, 0, 0)
-        argos_hint = QLabel("Somente Ren'Py, inglês → português brasileiro. Após baixar o modelo, roda na CPU sem enviar as falas pela internet.")
+        argos_hint = QLabel("Inglês → português brasileiro. Após baixar o modelo, roda na CPU sem enviar o texto pela internet.")
         argos_hint.setObjectName("muted")
         argos_hint.setWordWrap(True)
         argos_layout.addWidget(argos_hint)
@@ -1105,9 +1127,9 @@ class MainWindow(QMainWindow):
         actions.addWidget(self.cancel_translate_button)
         actions.addStretch()
         layout.addLayout(actions)
-        auto_button = QPushButton("Exportar + traduzir + importar automaticamente")
-        auto_button.clicked.connect(self.start_automatic_flow)
-        layout.addWidget(auto_button, alignment=Qt.AlignLeft)
+        self.auto_button = QPushButton("Exportar + traduzir + importar automaticamente")
+        self.auto_button.clicked.connect(self.start_automatic_flow)
+        layout.addWidget(self.auto_button, alignment=Qt.AlignLeft)
         self.translation_status = QLabel("")
         self.translation_status.setObjectName("muted")
         self.translation_status.setWordWrap(True)
@@ -1187,7 +1209,10 @@ class MainWindow(QMainWindow):
 
     def update_translation_provider(self, *_args: object) -> None:
         provider = self.translation_provider.currentData()
-        self.settings.setValue("translation/provider", provider)
+        engine = self.engine_combo.currentData()
+        if provider in ENGINE_PROVIDERS.get(engine, ()):
+            key = "translation/provider" if engine == "renpy" else f"translation/provider/{engine}"
+            self.settings.setValue(key, provider)
         self.ollama_model.setEnabled(provider == "ollama")
         self.provider_details.setCurrentIndex({GOOGLE_JSON: 1, ARGOS_LOCAL: 2, CHROME_LOCAL: 3}.get(provider, 0))
         if hasattr(self, "restore_translation_button"):
@@ -1200,37 +1225,51 @@ class MainWindow(QMainWindow):
     def _translation_scope(self) -> str:
         if not self.export_project:
             return ""
-        return json.dumps([str(Path(self.export_project).resolve()), self.export_language], ensure_ascii=False)
+        engine = self.export_engine or self.engine_combo.currentData()
+        return json.dumps([str(Path(self.export_project).resolve()), self.export_language if engine == "renpy" else engine],
+                          ensure_ascii=False)
+
+    def _matches_export_project(self) -> bool:
+        project = self.project_input.text().strip()
+        return bool(project and self.export_project and getattr(self, "export_engine", None) == self.engine_combo.currentData()
+                    and Path(project).resolve() == Path(self.export_project).resolve())
+
+    def _has_current_export(self) -> bool:
+        return bool(self.generated_path and self.generated_path.is_file() and self._matches_export_project())
 
     def update_translation_recovery(self) -> None:
         busy = any((self.export_thread, self.import_thread, self.translation_thread, self.lint_process))
-        renpy_export = self.generated_path and getattr(self, "export_engine", None) == "renpy"
-        has_progress = bool(renpy_export and checkpoint_path_for(self.generated_path, self._recovery_provider()).is_file())
+        engine = self.engine_combo.currentData()
+        current = self._has_current_export()
+        renpy_export = current and engine == "renpy"
+        has_progress = current and engine in ("renpy", "rpgm") and checkpoint_path_for(self.generated_path, self._recovery_provider()).is_file()
         self.argos_reuse_google.setEnabled(not busy and bool(renpy_export and checkpoint_path_for(self.generated_path).is_file()))
-        self.restore_translation_button.setEnabled(not busy and not self.generated_path and bool(self.settings.value("translation/last_renpy_export")))
+        self.restore_translation_button.setEnabled(not busy and not current and bool(self.settings.value(f"translation/last_{engine}_export")))
         self.export_pending_button.setEnabled(not busy and has_progress)
         self.import_pending_button.setEnabled(not busy and has_progress)
+        self.translate_button.setEnabled(not busy and current)
+        self.auto_button.setEnabled(not busy and bool(self.project_input.text().strip()))
 
     def restore_translation_export(self) -> None:
-        if any((self.export_thread, self.import_thread, self.translation_thread, self.lint_process)) or self.generated_path:
+        if any((self.export_thread, self.import_thread, self.translation_thread, self.lint_process)) or self._has_current_export():
             return
-        source = engine_workspace_dir("renpy", preview_workspace_root()) / translation_filename_for_engine("renpy")
+        engine = self.engine_combo.currentData()
+        source = engine_workspace_dir(engine, preview_workspace_root()) / translation_filename_for_engine(engine)
         try:
-            project, language = json.loads(str(self.settings.value("translation/last_renpy_export", "[]")))
+            project, language = json.loads(str(self.settings.value(f"translation/last_{engine}_export", "[]")))
             if not isinstance(project, str) or not project or not isinstance(language, str) or not language:
                 raise ValueError
             if not Path(project).is_dir() or not source.is_file():
                 raise ValueError
             provider = next((candidate for candidate in (self._recovery_provider(), *CHECKPOINT_PROVIDERS)
-                             if checkpoint_path_for(source, candidate).is_file()), None)
+                             if candidate in ENGINE_PROVIDERS[engine] and checkpoint_path_for(source, candidate).is_file()), None)
             if provider is None:
                 raise ValueError
         except (TypeError, ValueError):
             QMessageBox.warning(self, "Exportação salva", "Não encontrei o projeto, o TXT ou o progresso salvo. Selecione o jogo e exporte novamente.")
             return
-        self.engine_combo.setCurrentIndex(self.engine_combo.findData("renpy"))
         self.project_input.setText(project)
-        self.export_engine, self.export_project, self.export_language = "renpy", project, language
+        self.export_engine, self.export_project, self.export_language = engine, project, language
         self.generated_path = source
         self.translated_input.clear()
         self.automatic_flow = False
@@ -1242,7 +1281,7 @@ class MainWindow(QMainWindow):
         if any((self.export_thread, self.import_thread, self.translation_thread, self.lint_process)):
             QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar ou cancele a tradução para gerenciar as pendências.")
             return None
-        if not self.generated_path or getattr(self, "export_engine", None) != "renpy" or not checkpoint_path_for(self.generated_path, self._recovery_provider()).is_file():
+        if not self._has_current_export() or not checkpoint_path_for(self.generated_path, self._recovery_provider()).is_file():
             QMessageBox.warning(self, "Pendências", "Não há progresso salvo para este serviço na exportação atual.")
             return None
         return self.generated_path
@@ -1284,19 +1323,23 @@ class MainWindow(QMainWindow):
         if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None or self.lint_process is not None:
             QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar.")
             return
-        if not self.generated_path or not self.generated_path.is_file():
-            QMessageBox.warning(self, "Tradução local", "Exporte os textos antes de iniciar a tradução local.")
+        if not self._has_current_export():
+            self.automatic_flow = False
+            QMessageBox.warning(self, "Tradução local", "Exporte os textos do projeto selecionado antes de iniciar a tradução.")
             return
         provider = self.translation_provider.currentData()
         model = self.ollama_model.text().strip()
         if provider == "ollama" and not model:
             QMessageBox.warning(self, "Tradução local", "Informe o nome do modelo Ollama.")
             return
-        if provider in CHECKPOINT_PROVIDERS:
-            if self.export_engine != "renpy":
-                self.automatic_flow = False
-                QMessageBox.warning(self, "Tradução experimental", "O serviço selecionado está disponível apenas para exportações Ren'Py.")
-                return
+        if provider not in ENGINE_PROVIDERS.get(self.export_engine, ()):
+            self.automatic_flow = False
+            QMessageBox.warning(self, "Tradução", "Exporte o projeto e a engine selecionados com um serviço compatível.")
+            return
+        if self.export_engine == "rpgm" and not (self.generated_path.parent / RPGM_SAFE_EXPORT).is_file():
+            self.automatic_flow = False
+            QMessageBox.warning(self, "Tradução", "Gere uma nova exportação RPG Maker antes de usar o Argos.")
+            return
         if provider == GOOGLE_JSON:
             warning = ("As falas serão enviadas pela internet ao Google por um serviço não oficial, sem garantia de funcionamento ou ausência de limites. "
                        "Não envie conteúdo que você não queira compartilhar. Erros podem exigir revisão manual.\n\nContinuar?")
@@ -1471,7 +1514,7 @@ class MainWindow(QMainWindow):
         self.update_translation_recovery()
 
     def split_export(self) -> None:
-        if not self.generated_path or not self.generated_path.is_file():
+        if not self._has_current_export():
             QMessageBox.warning(self, "Dividir TXT", "Exporte os textos antes de dividir.")
             return
         folder = downloads_directory()
@@ -1489,7 +1532,7 @@ class MainWindow(QMainWindow):
         if any((self.export_thread, self.import_thread, self.translation_thread, self.lint_process)):
             QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar antes de substituir o TXT.")
             return
-        if not self.generated_path:
+        if not self._has_current_export():
             QMessageBox.warning(self, "Juntar partes", "Exporte os textos antes de juntar.")
             return
         remove = not self.keep_parts_check.isChecked()
@@ -1504,7 +1547,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Junção concluída", f"{len(parts)} partes unidas em:\n{self.generated_path}\nPartes removidas: {removed}")
 
     def _build_import_page(self) -> QWidget:
-        page, layout = self._page_shell("Importar tradução", "Selecione o TXT traduzido para aplicar ao projeto exportado neste preview.")
+        page, layout = self._page_shell("Importar tradução", "Selecione o TXT traduzido para aplicar ao projeto exportado.")
         self.import_summary = QLabel("Exporte um projeto antes de importar.")
         self.import_summary.setWordWrap(True)
         layout.addWidget(self.import_summary)
@@ -1524,6 +1567,9 @@ class MainWindow(QMainWindow):
         self.force_language_check.setChecked(self.settings.value("import/apply_force_language", False, type=bool))
         self.force_language_check.toggled.connect(lambda checked: self.settings.setValue("import/apply_force_language", checked))
         layout.addWidget(self.force_language_check)
+        self.rpgm_overlay_check = QCheckBox("Instalar overlay de diálogo RPG Maker")
+        self.rpgm_overlay_check.setToolTip("Opcional: adiciona um plugin ao jogo. A tradução funciona sem ele.")
+        layout.addWidget(self.rpgm_overlay_check)
         self.import_button = QPushButton("Validar e importar")
         self.import_button.setObjectName("primary")
         self.import_button.clicked.connect(self.start_import)
@@ -1921,7 +1967,7 @@ class MainWindow(QMainWindow):
             if self.review_operations_busy():
                 QMessageBox.warning(dialog, "Abrir jogo", "Aguarde a operação em andamento.")
                 return
-            self.launch_renpy_game(project, dialog)
+            self.launch_game(project, dialog)
 
         console.clicked.connect(toggle_console)
         open_game.clicked.connect(launch)
@@ -1946,8 +1992,50 @@ class MainWindow(QMainWindow):
     def review_operations_busy(self) -> bool:
         return any((self.export_thread, self.import_thread, self.translation_thread, self.lint_process))
 
-    def refresh_review_navigation(self) -> None:
-        self.nav_buttons[PAGE_REVIEW].setVisible(self.engine_combo.currentData() == "renpy")
+    def refresh_engine_workflow(self) -> None:
+        engine = self.engine_combo.currentData()
+        renpy = engine == "renpy"
+        for widget in (self.nav_buttons[PAGE_REVIEW], self.nav_buttons[PAGE_MEMORY], self.reuse_check,
+                       self.force_language_check, self.argos_reuse_google, self.renpy_settings,
+                       self.memory_count_card, self.phrase_count_card):
+            widget.setVisible(renpy)
+        self.rpgm_overlay_check.setVisible(engine == "rpgm")
+        self.rpgm_export_hint.setVisible(engine == "rpgm")
+        recovery = engine in ("renpy", "rpgm")
+        for widget in (self.restore_translation_button, self.export_pending_button, self.import_pending_button):
+            widget.setVisible(recovery)
+        if not renpy and self.stack.currentIndex() in (PAGE_MEMORY, PAGE_REVIEW):
+            self.show_page(PAGE_PROJECT)
+        providers = ENGINE_PROVIDERS[engine]
+        key = "translation/provider" if renpy else f"translation/provider/{engine}"
+        saved = self.settings.value(key, providers[0])
+        if renpy and saved == "google-mobile":
+            saved = GOOGLE_JSON
+        model = self.translation_provider.model()
+        blocked = self.translation_provider.blockSignals(True)
+        for index in range(self.translation_provider.count()):
+            enabled = self.translation_provider.itemData(index) in providers
+            model.item(index).setEnabled(enabled)
+            self.translation_provider.view().setRowHidden(index, not enabled)
+        self.translation_provider.setCurrentIndex(self.translation_provider.findData(saved if saved in providers else providers[0]))
+        self.translation_provider.blockSignals(blocked)
+        self.update_translation_provider()
+        self.refresh_export_context()
+
+    def refresh_export_context(self) -> None:
+        current = self._has_current_export()
+        summary = f"Projeto exportado: {self.export_project}" if current else "Exporte os textos do projeto selecionado para continuar."
+        self.translation_summary.setText(summary + (f"\nTXT: {self.generated_path}" if current else ""))
+        self.import_summary.setText(summary)
+        self.project_summary.setText(f"Engine: {self.engine_combo.currentText()}\nProjeto: {self.project_input.text() or '(não selecionado)'}")
+        for widget in (self.open_export_button, self.open_export_folder_button, self.split_button, self.join_button):
+            widget.setEnabled(current)
+        if self.import_thread is None:
+            self.import_button.setEnabled(current)
+        last_import = current and self.last_import_scope == self._translation_scope()
+        self.open_imported_game_button.setEnabled(last_import)
+        self.open_import_log_button.setEnabled(bool(last_import and self.import_log_path and Path(self.import_log_path).is_file()))
+        self.update_translation_recovery()
 
     def review_session_key(self, doc):
         # The map and original export identify the session; editing the translated
@@ -2026,11 +2114,11 @@ class MainWindow(QMainWindow):
         return True
 
     def open_imported_game(self) -> None:
-        if not self.export_project:
+        if not self._has_current_export():
             return
-        self.launch_renpy_game(Path(self.export_project), self)
+        self.launch_game(Path(self.export_project), self)
 
-    def launch_renpy_game(self, project: Path, parent: QWidget) -> None:
+    def launch_game(self, project: Path, parent: QWidget) -> None:
         executable = detectar_executavel_jogo(project)
         if executable is None:
             selected, _ = QFileDialog.getOpenFileName(parent, "Selecione o executável do jogo", str(project))
@@ -2054,7 +2142,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar.")
             return
         project = self.project_input.text().strip()
-        if not self.export_project or project != self.export_project or self.engine_combo.currentData() != self.export_engine:
+        if not self._matches_export_project():
             QMessageBox.warning(self, "Exportação necessária", "Exporte novamente o projeto e a engine selecionados antes de importar.")
             return
         translated = self.translated_input.text().strip()
@@ -2079,15 +2167,23 @@ class MainWindow(QMainWindow):
         self.export_button.setEnabled(False)
         self.import_status.setText("Importando tradução. Aguarde...")
         self.import_thread = QThread(self)
-        self.import_worker = ImportWorker(self.export_engine, project, translated, self.backup_check.isChecked(), self.export_language)
+        self.import_worker = ImportWorker(
+            self.export_engine, project, translated, self.backup_check.isChecked(), self.export_language,
+            rpgm_install_overlay=self.export_engine == "rpgm" and self.rpgm_overlay_check.isChecked(),
+        )
         self.import_worker.moveToThread(self.import_thread)
         self.import_thread.started.connect(self.import_worker.run)
         self.import_worker.finished.connect(self.import_complete)
         self.import_worker.finished.connect(self.import_thread.quit)
         self.import_worker.finished.connect(self.import_worker.deleteLater)
-        self.import_thread.finished.connect(lambda: setattr(self, "import_thread", None))
+        self.import_thread.finished.connect(self.import_worker_stopped)
         self.import_thread.finished.connect(self.import_thread.deleteLater)
         self.import_thread.start()
+
+    @Slot()
+    def import_worker_stopped(self) -> None:
+        self.import_thread = None
+        self.refresh_export_context()
 
     @Slot(object)
     def import_complete(self, result: object) -> None:
@@ -2101,7 +2197,7 @@ class MainWindow(QMainWindow):
                 self.review_import_key = None
             self.review_page.load(None)
             self.import_log_path = result.log_file
-            self.open_import_log_button.setEnabled(bool(self.import_log_path and Path(self.import_log_path).is_file()))
+            self.last_import_scope = self._translation_scope()
             if self.force_language_check.isChecked() and self.export_engine == "renpy":
                 source = self.force_language_path.text().strip()
                 try:
@@ -2116,7 +2212,7 @@ class MainWindow(QMainWindow):
                 except (OSError, ValueError) as exc:
                     self.import_status.setText(self.import_status.text() + f"\nNão foi possível aplicar force_language: {exc}")
             self.remember_project(self.export_project, self.export_engine, translated=True)
-            self.open_imported_game_button.setEnabled(True)
+            self.refresh_export_context()
             self.refresh_memory_data()
             details = self.import_status.text()
             if result.report and "files" in result.report:
@@ -2155,7 +2251,10 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Tabelas Unity", f"{len(candidates)} tabela(s) encontrada(s).\n" + "\n".join(warnings))
 
     def _build_settings_page(self) -> QWidget:
-        page, layout = self._page_shell("Configurações", "Defina uma vez os caminhos das ferramentas Ren'Py.")
+        page, page_layout = self._page_shell("Configurações", "Gerencie as pastas da biblioteca e os ajustes da engine selecionada.")
+        self.renpy_settings = QWidget()
+        layout = QVBoxLayout(self.renpy_settings)
+        layout.setContentsMargins(0, 0, 0, 0)
         default_unren = default_unren_folder()
         saved_unren = str(self.settings.value("renpy/unren_folder", ""))
         if saved_unren and not (Path(saved_unren) / "UnRen-forall.bat").is_file() and default_unren:
@@ -2191,6 +2290,8 @@ class MainWindow(QMainWindow):
         force_row.addWidget(force_browse)
         layout.addLayout(force_row)
         self.force_language_path.editingFinished.connect(lambda: self.settings.setValue("renpy/force_language", self.force_language_path.text().strip()))
+        page_layout.addWidget(self.renpy_settings)
+        layout = page_layout
         layout.addWidget(QLabel("Pastas para procurar jogos"))
         folder_hint = QLabel("Cada pasta deve conter as pastas dos jogos diretamente. A busca ocorre ao abrir o aplicativo e ao atualizar a biblioteca.")
         folder_hint.setWordWrap(True)
@@ -2252,8 +2353,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Launcher Ren'Py", "Não foi possível abrir o launcher selecionado.")
 
     def open_project_folder(self) -> None:
-        project = self.renpy_project()
-        if project is not None and not QDesktopServices.openUrl(QUrl.fromLocalFile(str(project))):
+        raw = self.project_input.text().strip()
+        if not raw or not Path(raw).is_dir():
+            QMessageBox.warning(self, "Projeto", "Selecione uma pasta de projeto válida.")
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(raw)):
             QMessageBox.warning(self, "Projeto", "Não foi possível abrir a pasta do projeto.")
 
     def open_game_for_preparation(self) -> None:
@@ -2515,8 +2619,8 @@ class MainWindow(QMainWindow):
         if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None or self.lint_process is not None:
             QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar.")
             return
-        if self.translation_provider.currentData() in (ARGOS_LOCAL, CHROME_LOCAL) and self.engine_combo.currentData() != "renpy":
-            QMessageBox.warning(self, "Tradução local", "O motor selecionado está disponível apenas para exportações Ren'Py.")
+        if self.translation_provider.currentData() not in ENGINE_PROVIDERS[self.engine_combo.currentData()]:
+            QMessageBox.warning(self, "Tradução local", "Selecione um serviço compatível com a engine do projeto.")
             return
         if QMessageBox.question(self, "Fluxo automático", "Exportar, traduzir com o serviço selecionado e importar no jogo? A pré-validação será exibida se houver alertas.", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
@@ -2533,24 +2637,27 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Projeto", "Selecione uma pasta de projeto válida antes de exportar.")
             self.show_page(1)
             return
-        self.export_engine = str(self.engine_combo.currentData())
-        identity_conflict = translation_memory_identity_conflict(project) if self.export_engine == "renpy" and self.reuse_check.isChecked() else None
+        engine = str(self.engine_combo.currentData())
+        identity_conflict = translation_memory_identity_conflict(project) if engine == "renpy" and self.reuse_check.isChecked() else None
         if identity_conflict:
             answer = QMessageBox.warning(self, "Possível conflito de memória", identity_conflict + "\n\nReutilizar e atualizar esta memória mesmo assim?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if answer != QMessageBox.Yes:
                 self.automatic_flow = False
                 return
-        workspace = engine_workspace_dir(self.export_engine, preview_workspace_root())
+        workspace = engine_workspace_dir(engine, preview_workspace_root())
         if workspace.exists() and any(workspace.iterdir()):
             if QMessageBox.question(self, "Arquivos existentes", f"A exportação pode substituir arquivos existentes em:\n{workspace}\n\nContinuar?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 self.automatic_flow = False
                 return
-        if self.export_engine == "unity":
+        if engine == "unity":
             selected = self.unity_tables.currentData() if getattr(self, "unity_tables_project", None) == str(Path(project).resolve()) else ""
             set_unity_selected_table_for_project(project, selected or None)
-        self.export_language = self.language_input.text().strip()
-        self.settings.setValue("renpy/language", self.export_language)
+        self.export_engine = engine
+        self.export_language = self.language_input.text().strip() if engine == "renpy" else ""
+        if engine == "renpy":
+            self.settings.setValue("renpy/language", self.export_language)
         self.export_project = None
+        self.last_import_scope = None
         self.pending_export_project = project
         self.remember_project(project, self.export_engine)
         self.open_imported_game_button.setEnabled(False)
@@ -2558,8 +2665,8 @@ class MainWindow(QMainWindow):
         self.open_export_button.setEnabled(False)
         self.open_export_folder_button.setEnabled(False)
         self.generated_path = None
-        if self.export_engine == "renpy":
-            self.settings.remove("translation/last_renpy_export")
+        if self.export_engine in ("renpy", "rpgm"):
+            self.settings.remove(f"translation/last_{self.export_engine}_export")
         self.export_status.setText("Exportando textos. Aguarde...")
         self.translation_status.setText("Exportando textos. Aguarde...")
         self.export_thread = QThread(self)
@@ -2572,13 +2679,13 @@ class MainWindow(QMainWindow):
         self.export_worker.finished.connect(self.export_worker.deleteLater)
         self.export_thread.finished.connect(self.export_worker_stopped)
         self.export_thread.finished.connect(self.export_thread.deleteLater)
-        self.update_translation_recovery()
+        self.refresh_export_context()
         self.export_thread.start()
 
     @Slot()
     def export_worker_stopped(self) -> None:
         self.export_thread = None
-        self.update_translation_recovery()
+        self.refresh_export_context()
 
     @Slot(object)
     def export_complete(self, result: object) -> None:
@@ -2591,14 +2698,12 @@ class MainWindow(QMainWindow):
             return
         self.generated_path = engine_workspace_dir(self.export_engine, preview_workspace_root()) / translation_filename_for_engine(self.export_engine)
         self.export_project = self.pending_export_project
-        if self.export_engine == "renpy":
-            self.settings.setValue("translation/last_renpy_export", self._translation_scope())
-        self.translated_input.setText(str(self.generated_path))
-        self.translation_summary.setText(f"Projeto exportado: {self.export_project}\nTXT: {self.generated_path}")
+        if self.export_engine in ("renpy", "rpgm"):
+            self.settings.setValue(f"translation/last_{self.export_engine}_export", self._translation_scope())
+        self.translated_input.setText(str(self.generated_path) if self.export_engine != "rpgm" else "")
         self.export_status.setText("\n".join([result.message, *result.warnings, f"TXT: {self.generated_path}"]))
         self.translation_status.setText(f"TXT exportado: {self.generated_path}")
-        self.open_export_button.setEnabled(self.generated_path.is_file())
-        self.open_export_folder_button.setEnabled(self.generated_path.is_file())
+        self.refresh_export_context()
         if self.export_engine == "renpy" and result.report:
             report = result.report
             top = sorted(report["files"], key=lambda item: item["new"], reverse=True)
@@ -2731,13 +2836,8 @@ class MainWindow(QMainWindow):
         for item, button in enumerate(self.nav_buttons):
             button.setChecked(item == index)
         self.breadcrumb.setText(self.nav_buttons[index].text().upper())
-        if index == PAGE_EXPORT:
-            self.project_summary.setText(f"Engine: {self.engine_combo.currentText()}\nProjeto: {self.project_input.text() or '(não selecionado)'}")
-        if index == PAGE_TRANSLATE:
-            self.translation_summary.setText(f"Projeto exportado: {self.export_project or '(nenhum)'}\nTXT: {self.generated_path or '(não exportado)'}")
-            self.update_translation_recovery()
-        if index == PAGE_IMPORT:
-            self.import_summary.setText(f"Projeto exportado: {self.export_project or '(nenhum)'}")
+        if index in (PAGE_EXPORT, PAGE_TRANSLATE, PAGE_IMPORT):
+            self.refresh_export_context()
         if index == PAGE_REVIEW and load_review and current != PAGE_REVIEW:
             self.load_review_page()
         return True

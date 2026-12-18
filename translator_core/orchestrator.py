@@ -116,6 +116,7 @@ def exportar(
     renpy_language: str = "portuguese",
     allow_identity_conflict: bool = False,
     renpy_excluded_folders: list[str] | None = None,
+    rpgm_safe_only: bool = False,
 ) -> JobResult:
     normalized = normalize_engine(engine)
     project = Path(project_dir)
@@ -128,7 +129,7 @@ def exportar(
     if normalized == ENGINE_RENPY:
         return exportar_renpy(project, workspace, use_translation_memory=use_translation_memory, language=renpy_language, allow_identity_conflict=allow_identity_conflict, excluded_folders=renpy_excluded_folders)
     if normalized == ENGINE_RPGM:
-        return exportar_rpgm(project, workspace)
+        return exportar_rpgm(project, workspace, safe_only=rpgm_safe_only)
     if normalized == ENGINE_UNITY:
         return exportar_unity(project, workspace)
     return JobResult(False, f"Engine não suportada: {engine}")
@@ -252,6 +253,7 @@ def importar(
     criar_backup: bool,
     *,
     renpy_language: str = "portuguese",
+    rpgm_install_overlay: bool = False,
 ) -> JobResult:
     normalized = normalize_engine(engine)
     workspace = engine_workspace_dir(normalized, workspace_dir)
@@ -273,6 +275,7 @@ def importar(
             workspace,
             translated_txt_path=translated_txt_path,
             criar_backup=criar_backup,
+            install_overlay=rpgm_install_overlay,
         )
     elif normalized == ENGINE_UNITY:
         result = importar_unity(

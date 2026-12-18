@@ -23,6 +23,7 @@ from uuid import uuid4
 
 from .models import JobResult
 from .renpy_core import EXPORT_PLAN_FILENAME, MAP_FILENAME, PLACEHOLDERS_FILENAME
+from . import rpgm_core
 
 
 TOKEN_RE = re.compile(r'\[PLACEHOLDER_\d+\]|\\[nrt"\\]')
@@ -266,7 +267,12 @@ def _needs_translation(text: str) -> bool:
 
 def _export_fingerprint(source: Path) -> dict[str, str]:
     fingerprint = {}
-    for name in (EXPORT_PLAN_FILENAME, MAP_FILENAME, PLACEHOLDERS_FILENAME):
+    names = (EXPORT_PLAN_FILENAME, MAP_FILENAME, PLACEHOLDERS_FILENAME)
+    if source.name == rpgm_core.TRANSLATIONS_FILENAME:
+        names = (rpgm_core.SAFE_EXPORT_FILENAME, rpgm_core.MAP_FILENAME, rpgm_core.PLACEHOLDERS_FILENAME)
+        if not all((source.parent / name).is_file() for name in names):
+            raise ValueError("Gere uma nova exportação RPG Maker no app antes de traduzir.")
+    for name in names:
         path = source.parent / name
         if not path.is_file():
             continue
@@ -304,12 +310,18 @@ class _Progress:
     manual: dict | None = None
     warnings: list[str] = field(default_factory=list)
 
+    def validate(self, source: str, result: str) -> str:
+        result = _validate_result(source, result)
+        if self.source.name == rpgm_core.TRANSLATIONS_FILENAME:
+            rpgm_core.validate_safe_translation(source, result)
+        return result
+
     @classmethod
     def load(cls, source: Path, scope: str, provider: str = GOOGLE_JSON, *, require_scope: bool = False) -> _Progress:
         original = source.read_bytes()
         lines = original.decode("utf-8-sig").splitlines(keepends=True)
         if not any(HEADER_RE.fullmatch(line.strip()) for line in lines):
-            raise ValueError("O TXT não contém blocos Ren'Py reconhecidos. Exporte novamente.")
+            raise ValueError("O TXT não contém blocos de exportação reconhecidos. Exporte novamente.")
         first_line = {}
         occurrences: Counter[str] = Counter()
         for index, line in enumerate(lines):
@@ -350,7 +362,7 @@ class _Progress:
                 if index not in index_to_text or not isinstance(translation, str):
                     raise ValueError("invalid completed dialogue")
                 text = index_to_text[index]
-                self.completed[text] = _validate_result(text, translation)
+                self.completed[text] = self.validate(text, translation)
             until = saved.get("blocked_until", 0)
             if type(until) not in (int, float) or not math.isfinite(until) or until < 0:
                 raise ValueError("invalid cooldown")
@@ -429,7 +441,8 @@ class _Progress:
         for line in self.lines:
             text = line.rstrip("\r\n")
             contents.append(self.completed.get(text, text) + line[len(text):])
-        _write_atomic(output, "".join(contents), encoding="utf-8-sig")
+        encoding = "utf-8" if self.source.name == rpgm_core.TRANSLATIONS_FILENAME else "utf-8-sig"
+        _write_atomic(output, "".join(contents), encoding=encoding)
         checkpoint_path_for(self.source, self.provider).unlink(missing_ok=True)
         return output
 
@@ -482,7 +495,7 @@ def import_pending_renpy(source: Path, translated: Path, *, scope: str = "", pro
             index = expected[header]
             original = state.lines[index].rstrip("\r\n")
             try:
-                results[original] = _validate_result(original, stripped)
+                results[original] = state.validate(original, stripped)
             except ValueError as exc:
                 raise ValueError(f"Linha {index + 1} do TXT original: {exc}.") from exc
             found.add(header)

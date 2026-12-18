@@ -20,6 +20,126 @@ except ImportError:
 
 @unittest.skipIf(QApplication is None, "PySide6 não instalado")
 class PreviewExportTests(unittest.TestCase):
+    def test_rpgm_workflow_filters_renpy_options_and_stale_exports(self) -> None:
+        from translator_core.unofficial_translate import ARGOS_LOCAL, CHROME_LOCAL, GOOGLE_JSON
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            root = Path(tmp)
+            settings = QSettings(str(root / "settings.ini"), QSettings.IniFormat)
+            settings.setValue("translation/provider", CHROME_LOCAL)
+            with patch("qt_preview.QSettings", return_value=settings):
+                window = MainWindow()
+                try:
+                    window.project_input.setText(str(root))
+                    rpgm = window.engine_combo.findData("rpgm")
+                    window.engine_combo.setCurrentIndex(rpgm)
+                    self.assertEqual(window.translation_provider.currentData(), ARGOS_LOCAL)
+                    for provider in ("ollama", GOOGLE_JSON, CHROME_LOCAL):
+                        self.assertFalse(window.translation_provider.model().item(window.translation_provider.findData(provider)).isEnabled())
+                    for widget in (window.reuse_check, window.force_language_check, window.argos_reuse_google,
+                                   window.renpy_settings, window.nav_buttons[5], window.nav_buttons[7]):
+                        self.assertTrue(widget.isHidden())
+                    self.assertFalse(window.rpgm_overlay_check.isHidden())
+                    self.assertFalse(window.translate_button.isEnabled())
+                    self.assertFalse(window.import_button.isEnabled())
+
+                    source = root / "rpgm_translations.txt"
+                    source.write_text("=== ARQUIVO_000 ===\nHello.\n", encoding="utf-8")
+                    (root / "rpgm_safe_export.json").write_text("{}", encoding="utf-8")
+                    window.generated_path = source
+                    window.export_engine, window.export_project = "rpgm", str(root)
+                    window.show_page(3)
+                    self.assertTrue(window.translate_button.isEnabled())
+                    with patch("qt_preview.model_ready", return_value=True), patch.object(window, "_launch_translation") as launch:
+                        window.translate_button.click()
+                        launch.assert_called_once_with(ARGOS_LOCAL, window.ollama_model.text().strip())
+                        self.assertFalse(window.active_argos_config.reuse_google)
+                    window.project_input.setText(str(root / "another game"))
+                    self.assertFalse(window.translate_button.isEnabled())
+                    self.assertFalse(window.import_button.isEnabled())
+                    window.engine_combo.setCurrentIndex(window.engine_combo.findData("renpy"))
+                    self.assertEqual(window.translation_provider.currentData(), CHROME_LOCAL)
+                    self.assertFalse(window.force_language_check.isHidden())
+                    self.assertTrue(window.rpgm_overlay_check.isHidden())
+                finally:
+                    window.close()
+                    app.processEvents()
+
+    def test_rpgm_app_exports_translates_and_imports_with_argos(self) -> None:
+        import json
+        from translator_core.unofficial_translate import ARGOS_LOCAL
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            root = Path(tmp)
+            game = root / "MZ game"
+            data = game / "data"
+            data.mkdir(parents=True)
+            path = data / "Map001.json"
+            event = {"pages": [{"list": [{"code": 401, "parameters": ["Hello \\V[1]."]}]}]}
+            path.write_text(json.dumps({"events": [None, event]}), encoding="utf-8")
+            settings = QSettings(str(root / "settings.ini"), QSettings.IniFormat)
+
+            def wait_for_idle(window, field):
+                thread = getattr(window, field)
+                self.assertIsNotNone(thread)
+                loop = QEventLoop()
+                thread.finished.connect(loop.quit)
+                QTimer.singleShot(8000, loop.quit)
+                loop.exec()
+                app.processEvents()
+                self.assertIsNone(getattr(window, field))
+
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp}), patch("qt_preview.QSettings", return_value=settings):
+                window = MainWindow()
+                try:
+                    window.project_input.setText(str(game))
+                    window.engine_combo.setCurrentIndex(window.engine_combo.findData("rpgm"))
+                    self.assertEqual(window.translation_provider.currentData(), ARGOS_LOCAL)
+                    with patch("qt_preview.QMessageBox.information"), patch("qt_preview.QMessageBox.warning") as warning, patch(
+                        "qt_preview.model_ready", return_value=True
+                    ), patch("translator_core.argos_translate._make_translator", return_value=lambda lines: [line.replace("Hello", "Ola") for line in lines]):
+                        window.export_button.click()
+                        wait_for_idle(window, "export_thread")
+                        self.assertEqual(window.translated_input.text(), "")
+                        window.translate_button.click()
+                        wait_for_idle(window, "translation_thread")
+                        self.assertTrue(window.translated_input.text().endswith(".argos_ptbr.txt"))
+                        window.import_button.click()
+                        wait_for_idle(window, "import_thread")
+                        warning.assert_not_called()
+                    payload = json.loads(path.read_bytes())
+                    self.assertEqual(payload["events"][1]["pages"][0]["list"][0]["parameters"], ["Ola \\V[1]."])
+                    self.assertTrue(window.open_imported_game_button.isEnabled())
+                finally:
+                    window.close()
+                    app.processEvents()
+
+    def test_rpgm_library_shows_runtime_version_and_overlay_is_opt_in(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            root = Path(tmp)
+            project = root / "Example-0.4.2"
+            (project / "js").mkdir(parents=True)
+            (project / "js/rmmz_core.js").write_text("Utils.RPGMAKER_VERSION = \"1.10.0\";\n", encoding="utf-8")
+            settings = QSettings(str(root / "settings.ini"), QSettings.IniFormat)
+            with patch("qt_preview.QSettings", return_value=settings):
+                window = MainWindow()
+                try:
+                    window.remember_project(str(project), "rpgm")
+                    for grid in (True, False):
+                        window.set_library_view(grid)
+                        self.assertEqual(window.library.item(0).data(Qt.UserRole + 1)["engine"].split(),
+                                         ["RPGM", "MZ", "1.10.0"])
+                    for engine in ("renpy", "rpgm", "unity"):
+                        window.engine_combo.setCurrentIndex(window.engine_combo.findData(engine))
+                        self.assertEqual(window.rpgm_overlay_check.isHidden(), engine != "rpgm")
+                        self.assertFalse(window.rpgm_overlay_check.isChecked())
+                finally:
+                    window.close()
+                    app.processEvents()
+
     def test_renpy_diagnostics_button_visibility_and_report_view(self) -> None:
         from PySide6.QtWidgets import QDialog, QPlainTextEdit, QPushButton
 
@@ -37,7 +157,7 @@ class PreviewExportTests(unittest.TestCase):
                 try:
                     for engine in ("rpgm", "unity", "renpy"):
                         window.engine_combo.setCurrentIndex(window.engine_combo.findData(engine))
-                        self.assertEqual(window.renpy_diagnostics_button.isHidden(), engine != "renpy")
+                        self.assertEqual(window.renpy_diagnostics_button.isVisibleTo(window.stack.widget(1)), engine == "renpy")
 
                     def inspect(dialog):
                         text = dialog.findChild(QPlainTextEdit)
@@ -65,7 +185,7 @@ class PreviewExportTests(unittest.TestCase):
                     window.show_page(1)
                     for engine in ("unity", "rpgm", "renpy"):
                         window.engine_combo.setCurrentIndex(window.engine_combo.findData(engine))
-                        self.assertEqual(window.renpy_mods_button.isHidden(), engine != "renpy")
+                        self.assertEqual(window.renpy_mods_button.isVisibleTo(window.stack.widget(1)), engine == "renpy")
                 finally:
                     window.close()
                     app.processEvents()
@@ -83,6 +203,8 @@ class PreviewExportTests(unittest.TestCase):
                     source.write_text("=== ARQUIVO_000 ===\nHello\n", encoding="ascii")
                     window.generated_path = source
                     window.export_engine = "renpy"
+                    window.export_project = tmp
+                    window.project_input.setText(tmp)
                     checkpoint_path_for(source).write_text("google", encoding="ascii")
                     window.translation_provider.setCurrentIndex(window.translation_provider.findData(CHROME_LOCAL))
                     self.assertEqual(window.provider_details.currentIndex(), 3)
@@ -145,6 +267,8 @@ class PreviewExportTests(unittest.TestCase):
                     google.write_text("google", encoding="utf-8")
                     window.generated_path = source
                     window.export_engine = "renpy"
+                    window.export_project = tmp
+                    window.project_input.setText(tmp)
                     window.translation_provider.setCurrentIndex(window.translation_provider.findData(ARGOS_LOCAL))
                     self.assertEqual(window.provider_details.currentIndex(), 2)
                     self.assertTrue(window.argos_reuse_google.isEnabled())
@@ -245,6 +369,8 @@ class PreviewExportTests(unittest.TestCase):
                 self.assertEqual(window.settings.value("translation/provider"), "google-unofficial")
                 window.generated_path = source
                 window.export_engine = "renpy"
+                window.export_project = tmp
+                window.project_input.setText(tmp)
                 with patch("qt_preview.QMessageBox.question", return_value=QMessageBox.Yes), patch.object(window, "_launch_translation") as launch:
                     window.start_local_translation()
                 launch.assert_called_once_with("google-unofficial", window.ollama_model.text().strip())
@@ -403,6 +529,8 @@ class PreviewExportTests(unittest.TestCase):
                 txt.write_text("=== ARQUIVO_000 ===\nHello\n", encoding="utf-8")
                 window.generated_path = txt
                 window.export_engine = "renpy"
+                window.export_project = tmp
+                window.project_input.setText(tmp)
                 with patch("qt_preview.QMessageBox.question", return_value=QMessageBox.No) as question:
                     window.start_local_translation()
                 self.assertTrue(question.called)
@@ -478,7 +606,7 @@ class PreviewExportTests(unittest.TestCase):
                 self.assertEqual(window.renpy_excluded_folders(str(Path(tmp) / "Different Game")), [])
                 self.assertIn("gallery", window.folder_filter_status.text())
                 window.close()
-    def test_unity_controls_follow_selected_engine(self) -> None:
+    def test_project_controls_follow_selected_engine(self) -> None:
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
             with patch.dict(os.environ, {"INTERFACE_TRADUTORES_MEMORY_DIR": tmp}), patch("qt_preview.QSettings", side_effect=lambda *_: QSettings(str(Path(tmp) / "settings.ini"), QSettings.IniFormat)):
@@ -486,13 +614,52 @@ class PreviewExportTests(unittest.TestCase):
                 window.show()
                 window.show_page(1)
                 app.processEvents()
-                for engine, hidden in (("renpy", True), ("unity", False), ("rpgm", True), ("unity", False)):
+                for engine in ("renpy", "unity", "rpgm", "renpy"):
                     window.engine_combo.setCurrentIndex(window.engine_combo.findData(engine))
                     app.processEvents()
-                    self.assertEqual(window.unity_controls.isHidden(), hidden)
-                    self.assertEqual(window.unity_tables.isVisible(), not hidden)
+                    self.assertEqual(window.renpy_controls.isVisible(), engine == "renpy")
+                    self.assertEqual(window.preparation_status.isVisible(), engine == "renpy")
+                    self.assertEqual(window.unity_controls.isVisible(), engine == "unity")
+                    self.assertEqual(window.unity_tables.isVisible(), engine == "unity")
+                    self.assertTrue(window.project_folder_button.isVisible())
+                window.projects = []
+                window.remember_project(tmp, "rpgm")
+                window.select_library_project(window.library.item(0))
+                self.assertEqual(window.engine_combo.currentData(), "rpgm")
+                self.assertFalse(window.renpy_controls.isVisible())
+                self.assertFalse(window.unity_controls.isVisible())
+                self.assertTrue(window.project_folder_button.isVisible())
                 window.close()
                 app.processEvents()
+
+    def test_open_project_folder_works_for_every_engine(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            project = (Path(tmp) / "Example game").resolve()
+            project.mkdir()
+            settings = QSettings(str(Path(tmp) / "settings.ini"), QSettings.IniFormat)
+            with patch("qt_preview.QSettings", return_value=settings):
+                window = MainWindow()
+                try:
+                    window.project_input.setText(str(project))
+                    for engine in ("rpgm", "unity", "renpy"):
+                        window.engine_combo.setCurrentIndex(window.engine_combo.findData(engine))
+                        with patch("qt_preview.QDesktopServices.openUrl", return_value=True) as open_url, patch(
+                            "qt_preview.QMessageBox.warning"
+                        ) as warning:
+                            window.project_folder_button.click()
+                            open_url.assert_called_once_with(QUrl.fromLocalFile(str(project)))
+                            warning.assert_not_called()
+                    window.project_input.setText(str(project / "missing"))
+                    with patch("qt_preview.QDesktopServices.openUrl") as open_url, patch(
+                        "qt_preview.QMessageBox.warning"
+                    ) as warning:
+                        window.project_folder_button.click()
+                        open_url.assert_not_called()
+                        self.assertEqual(warning.call_args.args[1], "Projeto")
+                finally:
+                    window.close()
+                    app.processEvents()
 
     def test_import_preferences_persist_between_windows(self) -> None:
         app = QApplication.instance() or QApplication([])

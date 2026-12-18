@@ -303,7 +303,11 @@ def translate_renpy_argos(config: ArgosTranslateConfig) -> JobResult:
             for results, count in _translate_argos_batches(pending, translate, config.cancel_event):
                 recovered += count
                 for text, result in results.items():
-                    state.record(text, result)
+                    try:
+                        state.record(text, state.validate(text, result))
+                    except ValueError:
+                        # Keep invalid lines pending instead of publishing an unimportable TXT.
+                        continue
                 if time.monotonic() - last_save >= 5:
                     save_progress()
                 _check_cancel(config.cancel_event)

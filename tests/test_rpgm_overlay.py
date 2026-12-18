@@ -6,9 +6,13 @@ import shutil
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 from translator_core.orchestrator import exportar, importar
-from translator_core.rpgm_core import OVERLAY_PLUGIN_FILENAME, detectar_runtime_rpgm, instalar_overlay_rpgm
+from translator_core.argos_translate import ArgosTranslateConfig, translate_renpy_argos
+from translator_core.rpgm_core import (
+    OVERLAY_PLUGIN_FILENAME, detectar_runtime_rpgm, detectar_versao_rpgm, instalar_overlay_rpgm,
+)
 
 
 class RpgmOverlayAndRecursiveTests(unittest.TestCase):
@@ -21,6 +25,117 @@ class RpgmOverlayAndRecursiveTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_read_runtime_version_without_starting_the_game_or_requiring_plugins(self) -> None:
+        for runtime, relative, version in (
+            ("MZ", "js/rmmz_core.js", "1.10.0"),
+            ("MV", "www/js/rpg_core.js", "1.6.2"),
+        ):
+            project = self.root / runtime
+            script = project / relative
+            script.parent.mkdir(parents=True)
+            script.write_text(f"Utils.RPGMAKER_VERSION = '{version}';\n", encoding="utf-8-sig")
+            self.assertEqual(detectar_versao_rpgm(project), f"{runtime} {version}")
+            self.assertEqual(detectar_versao_rpgm(script.parent.parent / "data"), f"{runtime} {version}")
+            script.write_text("// No version found\n", encoding="utf-8")
+            self.assertEqual(detectar_versao_rpgm(project), runtime)
+        self.assertIsNone(detectar_versao_rpgm(self.root / "unknown"))
+
+    def test_import_changes_plugins_only_when_requested_and_backs_up_config(self) -> None:
+        project = self.root / "game"
+        data, js = project / "data", project / "js"
+        data.mkdir(parents=True)
+        js.mkdir()
+        (js / "rmmz_core.js").write_text("Utils.RPGMAKER_VERSION = '1.10.0';\n", encoding="utf-8")
+        config = js / "plugins.js"
+        original = b"var $plugins = [];\n"
+        config.write_bytes(original)
+        (data / "PluginData.json").write_text('{"headerText":"Hello there"}', encoding="utf-8")
+        result = exportar("rpgm", project, self.workspace)
+        self.assertTrue(result.success, result.message)
+        ws = self.workspace / "rpgm"
+        txt = ws / "rpgm_translations.txt"
+        txt.write_text(txt.read_text(encoding="utf-8").replace("Hello there", "Ola"), encoding="utf-8")
+        plugin = js / "plugins" / OVERLAY_PLUGIN_FILENAME
+        result = importar("rpgm", project, self.workspace, txt, criar_backup=True)
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertFalse(plugin.exists())
+        result = importar("rpgm", project, self.workspace, txt, criar_backup=True, rpgm_install_overlay=True)
+        self.assertTrue(result.success, result.message)
+        self.assertTrue(plugin.is_file())
+        self.assertIn(OVERLAY_PLUGIN_FILENAME.removesuffix(".js"), config.read_text(encoding="utf-8"))
+        backed_up, = (ws / "backups").glob("*/js/plugins.js")
+        self.assertEqual(backed_up.read_bytes(), original)
+
+    def test_rpgm_multiline_and_trailing_empty_placeholder_rows_round_trip(self) -> None:
+        project = self.root / "multiline"
+        project.mkdir()
+        actors = project / "Actors.json"
+        original = json.dumps([None, {"name": "Hello", "description": "First row\nValue \\V[1]"},
+                               {"name": "Still in order"}])
+        actors.write_text(original, encoding="utf-8")
+        weapons = project / "Weapons.json"
+        weapons.write_text('[null, {"name":"Next file"}]', encoding="utf-8")
+        self.assertTrue(exportar("rpgm", project, self.workspace).success)
+        txt = self.workspace / "rpgm" / "rpgm_translations.txt"
+        source = txt.read_text(encoding="utf-8")
+        self.assertIn("First row[PLACEHOLDER_0]Value [PLACEHOLDER_1]\nStill in order", source)
+        translated = source.replace("Hello", "Ola").replace("First row", "Primeira linha").replace("Value", "Valor")
+        for broken in (translated.replace("Still in order\n", ""), translated.replace("[PLACEHOLDER_1]", "")):
+            txt.write_text(broken, encoding="utf-8")
+            result = importar("rpgm", project, self.workspace, txt, criar_backup=True)
+            self.assertFalse(result.success, result.message)
+            self.assertEqual(actors.read_text(encoding="utf-8"), original)
+        txt.write_text(translated, encoding="utf-8")
+        result = importar("rpgm", project, self.workspace, txt, criar_backup=True)
+        self.assertTrue(result.success, result.message)
+        self.assertFalse(result.warnings)
+        data = json.loads(actors.read_text(encoding="utf-8"))
+        self.assertEqual(data[1], {"name": "Ola", "description": "Primeira linha\nValor \\V[1]"})
+        self.assertEqual(data[2], {"name": "Still in order"})
+
+    def test_safe_rpgm_argos_round_trip_keeps_scripts_and_plugin_parameters(self) -> None:
+        project = self.root / "mz"
+        data = project / "data"
+        data.mkdir(parents=True)
+        commands = [
+            {"code": 401, "parameters": ["Hello \\V[1]."]},
+            {"code": 102, "parameters": [["Yes", "No"], 1, 0]},
+            {"code": 402, "parameters": [0, "Yes"]},
+            {"code": 355, "parameters": ['doSomething("Do not translate the script")']},
+            {"code": 357, "parameters": ["Plugin", "Action", "", {"title": "Plugin title"}]},
+        ]
+        path = data / "Map001.json"
+        path.write_text(json.dumps({"events": [None, {"name": "EV001", "pages": [{"list": commands}]}]}), encoding="utf-8")
+        original = path.read_bytes()
+        other = self.root / "other"
+        shutil.copytree(project, other)
+        ws = self.workspace / "rpgm"
+        self.assertTrue(exportar("rpgm", project, self.workspace, rpgm_safe_only=True).success)
+        txt = ws / "rpgm_translations.txt"
+        self.assertEqual(txt.read_text(encoding="utf-8").splitlines(),
+                         ["=== ARQUIVO_000 ===", "Hello [PLACEHOLDER_0].", "Yes", "No", "Yes", ""])
+        words = {"Hello [PLACEHOLDER_0].": "Ola [PLACEHOLDER_0].", "Yes": "Sim", "No": "Nao"}
+        with patch("translator_core.argos_translate._make_translator", return_value=lambda lines: [words[line] for line in lines]):
+            result = translate_renpy_argos(ArgosTranslateConfig(txt, self.root / "offline-model"))
+        self.assertTrue(result.success, result.message)
+        translated = Path(result.generated_files[0])
+        wrong_project = importar("rpgm", other, self.workspace, translated, criar_backup=True)
+        self.assertFalse(wrong_project.success)
+        self.assertEqual((other / "data" / path.name).read_bytes(), original)
+        path.write_bytes(original + b"\n")
+        changed = importar("rpgm", project, self.workspace, translated, criar_backup=True)
+        self.assertFalse(changed.success)
+        self.assertEqual(path.read_bytes(), original + b"\n")
+        path.write_bytes(original)
+        result = importar("rpgm", project, self.workspace, translated, criar_backup=True)
+        self.assertTrue(result.success, result.message)
+        actual = json.loads(path.read_bytes())["events"][1]["pages"][0]["list"]
+        self.assertEqual(actual[0]["parameters"], ["Ola \\V[1]."])
+        self.assertEqual(actual[1]["parameters"], [["Sim", "Nao"], 1, 0])
+        self.assertEqual(actual[2]["parameters"], [0, "Sim"])
+        self.assertEqual(actual[3:], commands[3:])
 
     def test_rpgm_recursive_generic_extraction_for_plugin_json(self) -> None:
         project = self.root / "rpgm_plugin_recursive"

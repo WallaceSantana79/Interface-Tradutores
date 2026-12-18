@@ -4,7 +4,7 @@ Aplicação desktop em Python para simplificar o fluxo de exportação/importaç
 
 ## Interface Atual
 
-A interface PySide6 é a interface usada pelos builds descritos abaixo. Ela inclui os fluxos de Ren'Py, RPG Maker e Unity, além da tradução automática com Ollama ou Google não oficial. RPG Maker e Unity precisam de mais validação com jogos reais; o fluxo Ren'Py é o foco atual.
+A interface PySide6 é a interface usada pelos builds descritos abaixo. Ela inclui os fluxos de Ren'Py, RPG Maker e Unity, além da tradução automática com Ollama ou Google não oficial. RPG Maker e Unity precisam de mais validação com jogos reais; o fluxo Ren'Py é o mais testado.
 
 O código da interface Tkinter anterior continua disponível em `app.py`. O fluxo Buzz permanece apenas nessa interface antiga e depende de Flatpak no Linux.
 
@@ -96,10 +96,14 @@ Para executar o app distribuído no Linux, rode o binário `InterfaceTradutores`
 
 Na Visão geral, a biblioteca permite adicionar pastas de jogos, alternar entre grade e lista e atualizar a busca. O duplo clique tenta abrir o jogo.
 
+Nos jogos RPG Maker, a biblioteca mostra o tipo e a versão da engine disponíveis no script do jogo (por exemplo, `RPGM MZ 1.10.0`). O fluxo RPGM trabalha com os JSON de MV/MZ. **Instalar overlay de diálogo RPG Maker** é opcional e vem desmarcado; sem ele, a importação não altera os plugins do jogo. Se uma exportação antiga não passar na validação de quantidade ou placeholders, gere um TXT novo antes de importar.
+
+O fluxo RPG Maker no app exporta diálogos, escolhas e campos conhecidos de banco de dados. Não traduz scripts, comandos de plugins nem arquivos de configuração por heurística. Use o TXT manualmente ou escolha **Argos** para traduzir inglês → PT-BR offline, com progresso retomável. O app verifica se o TXT pertence ao projeto atual e se os arquivos de origem continuam iguais aos da exportação antes de aplicar. A memória de tradução e a revisão com contexto ainda são exclusivas do Ren'Py.
+
 Na tela **Tradução automática** existe a opção **Exportar + traduzir + importar automaticamente**.
 Ela exporta, traduz com o serviço selecionado e segue para a importação normal. O Google não oficial pede confirmação antes de enviar textos pela internet; o Ollama processa localmente. Se uma etapa falhar ou for cancelada, o TXT exportado permanece disponível para o fluxo manual.
 
-Na tela **Tradução automática**, a seleção oferece Ollama, Argos (local), Chrome Translator (local) e Google não oficial. Argos, Chrome Translator e Google são experimentais e limitados a exportações Ren'Py. O método do Google usa uma resposta JSON e envia as falas pela internet, sem chave de API; funcionamento, limites e privacidade não são garantidos. Antes de enviar, o aplicativo pede confirmação. O serviço pode bloquear requisições ou mudar sem aviso.
+Na tela **Tradução automática**, os serviços mudam conforme a engine. O Ren'Py oferece Ollama, Argos (local), Chrome Translator (local) e Google não oficial; o RPG Maker oferece Argos. O método do Google usa uma resposta JSON e envia as falas pela internet, sem chave de API; funcionamento, limites e privacidade não são garantidos. Antes de enviar, o aplicativo pede confirmação. O serviço pode bloquear requisições ou mudar sem aviso.
 
 O Google experimental agrupa até oito falas por solicitação e processa até três lotes simultâneos. Falas protegidas idênticas são reutilizadas durante a mesma execução. Se os identificadores do lote estiverem intactos e na ordem correta, só as falas que não passaram na validação são reenviadas. Se não for possível associar com segurança cada resposta à fala original, o lote é refeito fala por fala. Se um código ainda for alterado na tentativa individual, o app tenta traduzir os trechos de texto separadamente; essa recuperação pode perder parte do contexto. Se ainda houver erro, a linha é informada e o progresso é mantido. Limites de acesso e erros de rede não são contornados. O resultado informa tempo, requisições, lotes refeitos total ou parcialmente, reenvios evitados e falas recuperadas por trechos.
 
@@ -113,11 +117,11 @@ Falhas temporárias de rede ou respostas HTTP 500/502/503/504 sem prazo de esper
 
 O tempo exibido ao final é a soma do tempo ativo das tentativas, sem incluir o período parado entre elas. O tempo é salvo no checkpoint periodicamente, ao cancelar e em caso de falha; um encerramento inesperado pode perder os segundos desde o último salvamento. Checkpoints anteriores a esse recurso continuam funcionando, mas o tempo das tentativas anteriores não está disponível e será indicado como tal. A contagem de requisições e de recuperações corresponde apenas à última execução.
 
-### Argos offline para Ren'Py
+### Argos offline para Ren'Py e RPG Maker
 
 Selecione **Argos (local, experimental)** para traduzir de inglês para português brasileiro. No primeiro uso, o app pede autorização para baixar cerca de 66 MB do [modelo Argos 1.9](https://github.com/argosopentech/argospm-index/blob/main/index.json). O pacote é verificado antes de instalar em `%LOCALAPPDATA%\InterfaceTradutores\models\argos` no Windows. Depois disso, a tradução roda na CPU e não envia falas pela internet. O modelo é derivado do OPUS-MT de Jörg Tiedemann e Santhosh Thottingal (EAMT 2020, CC BY 4.0).
 
-Se já houver progresso do Google para a mesma exportação, você pode usar **Aproveitar as falas já validadas no progresso do Google**. O Argos copia essas traduções sem alterar o checkpoint do Google e traduz apenas o que falta. O resultado vai para `all_translations.argos_ptbr.txt`. Se algumas falas não passarem na validação, o progresso do Argos fica salvo: selecione esse motor para retomar ou use **Exportar pendências** e **Carregar pendências traduzidas**. Revise a tradução antes de importar: o validador verifica a estrutura, não o sentido.
+No Ren'Py, se já houver progresso do Google para a mesma exportação, o Argos pode reaproveitá-lo sem alterar o checkpoint original. O resultado vai para `all_translations.argos_ptbr.txt` no Ren'Py ou `rpgm_translations.argos_ptbr.txt` no RPG Maker. Se algumas falas não passarem na validação, o progresso do Argos fica salvo: selecione esse motor para retomar ou use **Exportar pendências** e **Carregar pendências traduzidas**. Revise a tradução antes de importar: o validador verifica a estrutura, não o sentido.
 
 Em CPUs com mais núcleos, o Argos processa lotes em paralelo sem alterar o modelo, a quantização, o tamanho de lote de 16 ou o `beam_size=4`. A saída continua na ordem da exportação. O tempo ativo também é mostrado quando sobram falas pendentes.
 

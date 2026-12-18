@@ -282,6 +282,23 @@ class ReviewPage(QWidget):
             column.addWidget(widget)
             editors.addLayout(column)
         edit_layout.addLayout(editors)
+        self.context = QWidget()
+        context_layout = QHBoxLayout(self.context)
+        context_layout.setContentsMargins(0, 0, 0, 0)
+        self.context_fields = []
+        for title in ("Fala anterior", "Próxima fala"):
+            column = QVBoxLayout()
+            label = QLabel(title)
+            label.setTextFormat(Qt.PlainText)
+            field = QPlainTextEdit()
+            field.setReadOnly(True)
+            field.setMaximumHeight(58)
+            column.addWidget(label)
+            column.addWidget(field)
+            context_layout.addLayout(column, 1)
+            self.context_fields.append((title, label, field))
+        self.context.hide()
+        edit_layout.addWidget(self.context)
         vertical.addWidget(editor)
         vertical.setStretchFactor(0, 3)
         vertical.setStretchFactor(1, 2)
@@ -307,6 +324,10 @@ class ReviewPage(QWidget):
         self.save_button.setObjectName("primary")
         self.save_button.setEnabled(False)
         self.memory = QCheckBox("Atualizar memória")
+        self.memory.setToolTip(
+            "Reaproveita a correção para o mesmo personagem neste jogo. "
+            "Deixe desmarcado se a tradução depende de quem está ouvindo ou desta cena."
+        )
         footer.addWidget(self.memory)
         self.helper = self.button(footer, "Ativar modo de revisão", self.toggle_helper)
         footer.addStretch()
@@ -452,10 +473,25 @@ class ReviewPage(QWidget):
             self.translation.setReadOnly(not row or row.target is None)
             self.location.setText(
                 f"{row.file}:{row.line or '—'}" + (f" · TXT:{row.txt_line}" if row.txt_line else "")
+                + (f" · Personagem: {row.speaker}" if row.speaker else "")
                 + (" · somente leitura" if row.target is None else "") if row else "Selecione uma fala."
             )
+            self.refresh_context()
         finally:
             self.loading_editor = False
+
+    def refresh_context(self):
+        doc = self.model.doc
+        neighbors = doc.neighbors(self.selected_row) if doc and self.selected_row is not None else (None, None)
+        self.context.setVisible(any(index is not None for index in neighbors))
+        for (title, label, field), index in zip(self.context_fields, neighbors):
+            row = doc.rows[index] if index is not None else None
+            label.setText(f"{title} · {row.speaker}" if row and row.speaker else title)
+            if row is None:
+                field.clear()
+            else:
+                translation = self.model.text(index)
+                field.setPlainText(f"{row.source}\n{translation}" if translation and translation != row.source else row.source)
 
     def stage_editor(self):
         if not self.loading_editor and self.selected_row is not None and not self.translation.isReadOnly():

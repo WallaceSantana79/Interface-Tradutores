@@ -157,6 +157,8 @@ O botão opcional **Verificar projeto com SDK** executa o Lint do Ren'Py compat�
 
 A memória também registra o caminho do projeto e os nomes normalizados dos executáveis encontrados. Se outro projeto gerar a mesma chave de memória, mas tiver executáveis diferentes, o aplicativo pede confirmação antes de reutilizá-la. Memórias antigas continuam funcionando e recebem essas informações após uma importação. A verificação é um alerta: nomes de executáveis podem mudar entre versões ou ser compartilhados por jogos diferentes.
 
+Correções salvas pela tela **Revisão Ren'Py** com **Atualizar memória** podem ser reaproveitadas pelo mesmo personagem em versões futuras do jogo. A associação usa o identificador da fala no script (por exemplo, `ana` ou `mc`), não o nome exibido no jogo. Quando existe uma correção por personagem, a tradução genérica dessa frase não é mais usada para outros personagens. Falas sem personagem identificado são corrigidas somente no jogo; menus e textos de interface continuam usando a memória genérica. Se a frase depender da pessoa com quem o personagem fala ou da cena, salve sem atualizar a memória.
+
 Na tela Exportar há opções para dividir/juntar TXT grande:
 - **Dividir TXT gerado**: cria `parte_00.txt`, `parte_01.txt`, ... em `Downloads`.
 - Na divisão, o app também grava `parte_manifest.json` para validar segurança da junção.
@@ -241,7 +243,7 @@ Na tela **Projeto**, com Ren'Py selecionado, estão disponíveis as ferramentas 
 
 ### Revisão Ren'Py
 
-A página **Revisão Ren'Py** abre os `.rpy` do jogo selecionado, mesmo se ele foi traduzido fora do app. Mostra arquivo, linha, texto original e tradução. O modo **Antes de importar** permite revisar o TXT da exportação atual sem alterar o jogo. As falas recuperadas da memória são somente leitura nesse modo.
+A página **Revisão Ren'Py** abre os `.rpy` do jogo selecionado, mesmo se ele foi traduzido fora do app. Mostra arquivo, linha, texto original, tradução e o identificador do personagem quando disponível. Abaixo do editor, a fala anterior e a próxima do mesmo arquivo ajudam a conferir o contexto, mesmo quando a busca esconde essas linhas. O modo **Antes de importar** permite revisar o TXT da exportação atual sem alterar o jogo. As falas recuperadas da memória são somente leitura nesse modo.
 
 Use `Ctrl+F` para buscar, `Ctrl+H` para substituir na tradução ou `Ctrl+G` para ir a uma linha. A busca oferece regex, diferenciação de maiúsculas, palavra inteira e filtros por arquivo ou aviso. Substituir em lote mostra uma prévia e não grava nada até **Salvar**.
 

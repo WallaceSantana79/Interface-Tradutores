@@ -6,7 +6,7 @@ import re
 import tempfile
 from bisect import bisect_right
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import renpy_core as core
@@ -15,7 +15,6 @@ from .utils import create_backup_snapshot
 
 
 _QUOTED = re.compile(r'"((?:\\.|[^"\\])*)"')
-_BLOCK = re.compile(r"^translate\s+(\w+)\s+(\w+):\s*(?:#.*)?$")
 _CODES = re.compile(r"\[PLACEHOLDER_\d+\]")
 _ESCAPES = re.compile(r'\\(?:[nrt\\])')
 _SEPARATOR = re.compile(r"(\[[^\]\r\n]+\])([.!?,:;…]+ +| +)(?=[^\W\d_])")
@@ -36,6 +35,7 @@ class ReviewRow:
     protected_source: str = ""
     placeholders: tuple[str, ...] = ()
     block: str = ""
+    speaker: str | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +61,21 @@ class ReviewDocument:
         drafts = drafts or {}
         return [*self.issues, *(issue for i, row in enumerate(self.rows)
                                 for issue in row_issues(row, i, drafts.get(i, row.translation)))]
+
+    def neighbors(self, index: int) -> tuple[int | None, int | None]:
+        row = self.rows[index]
+        if not row.block or row.block == "strings":
+            return None, None
+
+        def neighbor(offset: int) -> int | None:
+            other = index + offset
+            if 0 <= other < len(self.rows):
+                candidate = self.rows[other]
+                if candidate.file == row.file and candidate.block and candidate.block != "strings":
+                    return other
+            return None
+
+        return neighbor(-1), neighbor(1)
 
 
 def _text(raw: bytes) -> str:
@@ -94,15 +109,14 @@ def _located(content: str, file: str, path: Path, language: str) -> list[ReviewR
         if len(dialogue_candidates) > 1:
             for row_index in dialogue_candidates:
                 row = result[row_index]
-                result[row_index] = ReviewRow(row.file, row.line, row.source, row.translation,
-                                              protected_source=row.protected_source, placeholders=row.placeholders, block=row.block)
+                result[row_index] = replace(row, target=None, span=(0, 0))
         dialogue_candidates.clear()
 
     for index, line in enumerate(lines):
         trimmed = line.strip()
         if trimmed and not line[0].isspace() and not trimmed.startswith("#"):
             finish_block()
-            header = _BLOCK.fullmatch(trimmed)
+            header = core._TRANSLATE_BLOCK.fullmatch(trimmed)
             block = header[2] if header and header[1] == language and header[2] not in {"python", "style"} else ""
             continue
         if not block:
@@ -124,6 +138,7 @@ def _located(content: str, file: str, path: Path, language: str) -> list[ReviewR
         actual = lines[next_index][:translated[0].start()].strip() if translated else ""
         indent = len(line) - len(line.lstrip())
         aligned = bool(translated) and len(lines[next_index]) - len(lines[next_index].lstrip()) == indent
+        speaker = core.dialogue_speaker(prefix) if not old else None
         dialogue = re.fullmatch(r"(?:[\w.]+(?:\s+@?[\w.]+)*)?", prefix) and prefix.split(" ", 1)[0] not in {
             "show", "hide", "scene", "jump", "call", "return", "python", "play", "queue", "stop", "image", "define", "default",
         }
@@ -145,7 +160,8 @@ def _located(content: str, file: str, path: Path, language: str) -> list[ReviewR
             candidate = translated[item] if aligned and item < len(translated) else None
             span = tuple(offsets[next_index] + i for i in candidate.span(1)) if editable and candidate else (0, 0)
             result.append(ReviewRow(file, next_index + 1 if candidate else None, source, candidate[1] if candidate else "",
-                                    path if editable else None, span, protected_source=protected, placeholders=tuple(tags), block=block))
+                                    path if editable else None, span, protected_source=protected, placeholders=tuple(tags),
+                                    block=block, speaker=speaker if aligned and actual == prefix and len(original) == 1 else None))
             if not old and candidate:
                 dialogue_candidates.append(len(result) - 1)
     finish_block()
@@ -239,13 +255,15 @@ def load_txt(project: Path, language: str, workspace: Path, txt: Path) -> Review
         blob = path.read_bytes()
         doc.originals[path] = blob
         located = _located(_text(blob), file, path, language)
-        sources, tags = core.extrair_textos(path)
+        sources, tags, speakers = core._extract_text_slots(path)
         items = entries[key]["items"] if plan else [
             {"status": "new" if source else "skip", "source": source, "placeholders": ph}
             for source, ph in zip(sources, tags, strict=True)
         ]
         if plan and (entries[key]["relpath"] != file or [item["source"] for item in items] != sources
-                     or [item["placeholders"] for item in items] != tags):
+                     or [item["placeholders"] for item in items] != tags
+                     or any("speaker" in item and item["speaker"] != speaker
+                            for item, speaker in zip(items, speakers))):
             raise ValueError(f"O .rpy mudou desde a exportação ou pertence a outra versão: {file}")
         if reference is not None and reference.get(key, []) != (
             [item["source"] for item in items if item["status"] == "new"] if plan else sources
@@ -267,7 +285,8 @@ def load_txt(project: Path, language: str, workspace: Path, txt: Path) -> Review
             # Use line numbers only when the whole source sequence matches.
             row = located[located_index] if located_index < len(located) else None
             located_index += 1
-            line = row.line if sequence_ok and row and row.source == original else None
+            row = row if sequence_ok and row and row.source == original else None
+            line = row.line if row else None
             span = (0, 0)
             target = None
             txt_line = None
@@ -281,7 +300,7 @@ def load_txt(project: Path, language: str, workspace: Path, txt: Path) -> Review
                     txt_line = bisect_right(line_starts, a) + 1
                 cursor += 1
             doc.rows.append(ReviewRow(file, line, original, core.restaurar_placeholders(value, ph), target,
-                                      span, txt_line, protected, ph))
+                                      span, txt_line, protected, ph, row.block if row else "", row.speaker if row else None))
     return doc
 
 
@@ -427,39 +446,51 @@ def _update_memory(doc: ReviewDocument, normalized: dict[int, str]) -> list[str]
     conflict = core.translation_memory_identity_conflict(doc.project)
     if conflict:
         return ["Possível conflito de identidade: a memória não foi alterada."]
-    groups: dict[str, list[tuple[ReviewRow, str]]] = {}
+    groups: dict[tuple[str, str | None], list[tuple[ReviewRow, str]]] = {}
+    unresolved = 0
     for index, new in normalized.items():
         row = doc.rows[index]
-        groups.setdefault(row.protected_source, []).append((row, new))
+        if row.speaker is None and row.block != "strings":
+            unresolved += 1
+            continue
+        groups.setdefault((row.protected_source, row.speaker), []).append((row, new))
     memory = core._load_translation_memory(doc.project)
     entries = memory["entries"]
     skipped = updated = 0
     now = core._utc_now_iso()
-    for source, edits in groups.items():
+    for (source, speaker), edits in groups.items():
         row, value = edits[0]
-        old = entries.get(core._source_hash(source))
-        if len({new for _, new in edits}) != 1 or (old and (not isinstance(old, dict) or old.get("source") != source
+        source_hash = core._source_hash(source)
+        variants = core._speaker_variants(memory, source_hash)
+        old = variants.get(speaker) if speaker else entries.get(source_hash)
+        if (not speaker and variants) or len({(new, item.placeholders) for item, new in edits}) != 1 or (
+                old and (not isinstance(old, dict) or old.get("source") != source
+                or (speaker and old.get("placeholders") != list(row.placeholders))
                 or not any(old.get("translation") == _protect(item, item.translation) for item, _ in edits))):
             skipped += 1
             continue
-        entries[core._source_hash(source)] = {
+        entry = {
             **(old or {}), "source": source, "translation": value, "placeholders": list(row.placeholders),
             "last_relpath": row.file, "use_count": (old or {}).get("use_count", 0),
             "created_at": (old or {}).get("created_at", now), "updated_at": now,
         }
+        if speaker:
+            variants[speaker] = entry
+            if not isinstance(memory.get("speaker_entries"), dict):
+                memory["speaker_entries"] = {}
+            memory["speaker_entries"][source_hash] = variants
+        else:
+            entries[source_hash] = entry
         updated += 1
     if updated:
         memory.setdefault("project_identity", core._project_identity(doc.project))
         memory.setdefault("created_at", now)
         memory["updated_at"] = now
-        memory_path = core._memory_path_for_project(doc.project)
-        memory_path.parent.mkdir(parents=True, exist_ok=True)
-        temp = _stage(memory_path, json.dumps(memory, ensure_ascii=False, indent=2).encode("utf-8"))
-        try:
-            os.replace(temp, memory_path)
-        finally:
-            temp.unlink(missing_ok=True)
-    return [f"Memória atualizada: {updated} fala(s); {skipped} conflito(s) preservado(s)."]
+        core._save_translation_memory(doc.project, memory)
+    notice = f"Memória atualizada: {updated} fala(s); {skipped} conflito(s) preservado(s)."
+    if unresolved:
+        notice += f" {unresolved} fala(s) sem personagem identificado foram salvas só no jogo."
+    return [notice]
 
 
 def review_helper_state(project: Path) -> str:

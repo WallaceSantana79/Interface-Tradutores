@@ -50,6 +50,14 @@ _TECHNICAL_ASSET_REF_RE = re.compile(
     r"(?![A-Za-z0-9_])",
     flags=re.IGNORECASE,
 )
+_TRANSLATE_BLOCK = re.compile(r"translate\s+(\w+)\s+(\w+):\s*(?:#.*)?$")
+_SPEAKER_PREFIX = re.compile(r"([\w.]+)(?:\s+(?:@\s*)?[\w.]+)*")
+_NON_SPEAKERS = {
+    "show", "hide", "scene", "jump", "call", "return", "python", "play",
+    "queue", "stop", "image", "define", "default", "voice", "extend",
+    "narrator", "with", "pause", "menu", "window", "label", "pass",
+    "if", "elif", "else", "while", "for", "translate", "old", "new", "centered",
+}
 
 
 def expected_workspace_files() -> list[str]:
@@ -96,14 +104,18 @@ def list_translation_memories() -> list[RenpyTranslationMemoryInfo]:
             game_key = str(data.get("game_key") or path.stem)
             created_at = str(data.get("created_at") or "")
             updated_at = str(data.get("updated_at") or "")
+            all_entries = [*entries.values(), *(
+                entry for variants in _speaker_entries(data).values()
+                if isinstance(variants, dict) for entry in variants.values()
+            )]
             entry_created_at = sorted(
                 str(entry.get("created_at"))
-                for entry in entries.values()
+                for entry in all_entries
                 if isinstance(entry, dict) and isinstance(entry.get("created_at"), str)
             )
             entry_updated_at = sorted(
                 str(entry.get("updated_at"))
-                for entry in entries.values()
+                for entry in all_entries
                 if isinstance(entry, dict) and isinstance(entry.get("updated_at"), str)
             )
             if not created_at and entry_created_at:
@@ -114,6 +126,7 @@ def list_translation_memories() -> list[RenpyTranslationMemoryInfo]:
         except (OSError, ValueError, json.JSONDecodeError):
             game_key = path.stem
             entries = {}
+            all_entries = []
             created_at = ""
             updated_at = ""
             is_valid = False
@@ -126,7 +139,7 @@ def list_translation_memories() -> list[RenpyTranslationMemoryInfo]:
             RenpyTranslationMemoryInfo(
                 path=path,
                 game_key=game_key,
-                entries_count=len(entries),
+                entries_count=len(all_entries),
                 created_at=created_at,
                 updated_at=updated_at,
                 size_bytes=size_bytes,
@@ -258,12 +271,40 @@ def _load_translation_memory(project_dir: str | Path) -> dict:
 def _save_translation_memory(project_dir: str | Path, memory: dict) -> Path:
     path = _memory_path_for_project(project_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(memory, ensure_ascii=False, indent=2), encoding="utf-8")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            json.dump(memory, output, ensure_ascii=False, indent=2)
+            output.close()
+            os.replace(temporary, path)
+        finally:
+            output.close()
+            temporary.unlink(missing_ok=True)
     return path
 
 
-def _memory_entry_for_source(memory: dict, source_text: str) -> dict | None:
-    entry = memory.get("entries", {}).get(_source_hash(source_text))
+def _speaker_entries(memory: dict) -> dict:
+    entries = memory.get("speaker_entries")
+    return entries if isinstance(entries, dict) else {}
+
+
+def _speaker_variants(memory: dict, source_hash: str) -> dict:
+    variants = _speaker_entries(memory).get(source_hash)
+    return variants if isinstance(variants, dict) else {}
+
+
+def _memory_entry_for_source(
+    memory: dict, source_text: str, source_hash: str, speaker: str | None, placeholders: list[str], *,
+    allow_speaker_memory: bool = True,
+) -> dict | None:
+    variants = _speaker_variants(memory, source_hash)
+    # Once an approved variant exists, the old generic entry is ambiguous.
+    if variants:
+        entry = variants.get(speaker) if allow_speaker_memory else None
+        if not isinstance(entry, dict) or entry.get("placeholders") != placeholders:
+            return None
+    else:
+        entry = memory["entries"].get(source_hash)
     if not isinstance(entry, dict):
         return None
     if entry.get("source") != source_text:
@@ -377,27 +418,55 @@ def extract_all_quoted_text(s: str) -> list[str]:
     return re.findall(r'"((?:\\.|[^"\\])*)"', s)
 
 
-def extrair_textos(caminho: Path) -> tuple[list[str], list[list[str]]]:
+def dialogue_speaker(prefix: str) -> str | None:
+    match = _SPEAKER_PREFIX.fullmatch(prefix)
+    if match and match[1] not in _NON_SPEAKERS and all(part.isidentifier() for part in match[1].split(".")):
+        return match[1]
+    return None
+
+
+def _extract_text_slots(caminho: Path) -> tuple[list[str], list[list[str]], list[str | None]]:
     textos: list[str] = []
     placeholders_list: list[list[str]] = []
+    speakers: list[str | None] = []
 
     with caminho.open("r", encoding="utf-8-sig") as f:
         linhas = f.readlines()
 
-    for linha in linhas:
+    dialogue_block = False
+    for idx, linha in enumerate(linhas):
         stripped = linha.lstrip()
+        if stripped.strip() and not linha[0].isspace() and not stripped.startswith("#"):
+            header = _TRANSLATE_BLOCK.fullmatch(stripped.strip())
+            dialogue_block = bool(header and header[2] not in {"strings", "python", "style"})
 
         if stripped.startswith("#") and re.match(r"#\s*voice\b", stripped):
             textos.append("")
             placeholders_list.append([])
+            speakers.append(None)
             continue
 
         if stripped.startswith("#") and '"' in stripped:
             matches = extract_all_quoted_text(linha)
+            speaker = None
+            if dialogue_block and len(matches) == 1:
+                prefix = stripped[1:stripped.index('"')].strip()
+                speaker = dialogue_speaker(prefix)
+                if speaker:
+                    following = idx + 1
+                    while following < len(linhas) and (
+                        not linhas[following].strip() or re.match(r"\s*(?:#\s*)?voice\s", linhas[following])
+                    ):
+                        following += 1
+                    target = linhas[following] if following < len(linhas) else ""
+                    if (target.partition('"')[0].strip() != prefix or len(extract_all_quoted_text(target)) != 1
+                            or len(linha) - len(stripped) != len(target) - len(target.lstrip())):
+                        speaker = None
             for quoted in matches:
                 protegido, phs = proteger_placeholders(quoted)
                 textos.append(protegido)
                 placeholders_list.append(phs)
+                speakers.append(speaker)
             continue
 
         if stripped.startswith("old ") and '"' in stripped:
@@ -406,9 +475,15 @@ def extrair_textos(caminho: Path) -> tuple[list[str], list[list[str]]]:
                 protegido, phs = proteger_placeholders(quoted)
                 textos.append(protegido)
                 placeholders_list.append(phs)
+                speakers.append(None)
             continue
 
-    return textos, placeholders_list
+    return textos, placeholders_list, speakers
+
+
+def extrair_textos(caminho: Path) -> tuple[list[str], list[list[str]]]:
+    texts, placeholders, _ = _extract_text_slots(caminho)
+    return texts, placeholders
 
 
 def carregar_traducoes_global(nome_txt: str | Path) -> dict[str, list[str]]:
@@ -718,13 +793,13 @@ def exportar_renpy(
             message="Nenhum arquivo .rpy encontrado para exportação. Confira a pasta de tradução e os filtros selecionados.",
         )
 
-    export_entries: list[tuple[str, list[str], list[list[str]]]] = []
+    export_entries: list[tuple[str, list[str], list[list[str]], list[str | None]]] = []
 
     for caminho in arquivos_rpy:
-        textos, phs_list = extrair_textos(caminho)
+        textos, phs_list, speakers = _extract_text_slots(caminho)
         if textos:
             relpath = caminho.relative_to(project).as_posix()
-            export_entries.append((relpath, textos, phs_list))
+            export_entries.append((relpath, textos, phs_list, speakers))
 
     mapa_arquivos: dict[str, str] = {}
     translations_path = workspace / TRANSLATIONS_FILENAME
@@ -734,7 +809,7 @@ def exportar_renpy(
     memory = _load_translation_memory(project) if use_translation_memory else None
     total_texts = sum(
         sum(1 for texto in textos if texto != "")
-        for _relpath, textos, _placeholders in export_entries
+        for _relpath, textos, _placeholders, _speakers in export_entries
     )
     reused_count = 0
     new_count = 0
@@ -743,7 +818,7 @@ def exportar_renpy(
     with translations_path.open("w", encoding="utf-8-sig") as f_txt, placeholders_path.open(
         "w", encoding="utf-8-sig"
     ) as f_ph:
-        for i, (relpath, textos, placeholders) in enumerate(export_entries):
+        for i, (relpath, textos, placeholders, speakers) in enumerate(export_entries):
             chave_arquivo = f"ARQUIVO_{i:03d}"
             mapa_arquivos[chave_arquivo] = relpath
             visible_texts: list[str] = []
@@ -763,7 +838,10 @@ def exportar_renpy(
                     )
                     continue
                 hash_value = _source_hash(texto)
-                memory_entry = _memory_entry_for_source(memory, texto) if memory else None
+                speaker = speakers[idx_t]
+                memory_entry = _memory_entry_for_source(
+                    memory, texto, hash_value, speaker, phs, allow_speaker_memory=not conflict,
+                ) if memory else None
                 if memory_entry is not None:
                     reused_count += 1
                     plan_items.append(
@@ -771,6 +849,7 @@ def exportar_renpy(
                             "status": "memory",
                             "source": texto,
                             "hash": hash_value,
+                            "speaker": speaker,
                             "translation": memory_entry["translation"],
                             "placeholders": phs,
                         }
@@ -785,6 +864,7 @@ def exportar_renpy(
                         "status": "new",
                         "source": texto,
                         "hash": hash_value,
+                        "speaker": speaker,
                         "new_index": len(visible_texts) - 1,
                         "placeholders": phs,
                     }
@@ -951,6 +1031,17 @@ def _update_translation_memory_from_import(
             if not source:
                 continue
             entry_hash = _source_hash(source)
+            variants = _speaker_variants(memory, entry_hash)
+            if variants:
+                approved = variants.get(item.get("speaker"))
+                if (item.get("status") == "memory" and isinstance(approved, dict)
+                        and approved.get("source") == source
+                        and approved.get("translation") == translations[idx]
+                        and approved.get("placeholders") == item.get("placeholders")):
+                    approved["use_count"] = int(approved.get("use_count") or 0) + 1
+                    approved["last_relpath"] = relpath
+                    approved["updated_at"] = now
+                continue
             previous = entries.get(entry_hash)
             if not isinstance(previous, dict):
                 previous = {}
@@ -1049,9 +1140,11 @@ def importar_renpy(
                 if len(t_map[chave]) != len(p_map[chave]):
                     raise ValueError(f"{mapa_arquivos[chave]}: quantidade de traduções e placeholders não corresponde.")
                 items = plan_by_key.get(chave, {}).get("items", [])
-                sources, source_placeholders = extrair_textos(full)
+                sources, source_placeholders, speakers = _extract_text_slots(full)
                 if plan is not None:
-                    if sources != [item.get("source", "") for item in items] or source_placeholders != p_map[chave]:
+                    if (sources != [item.get("source", "") for item in items] or source_placeholders != p_map[chave]
+                            or any("speaker" in item and item["speaker"] != speaker
+                                   for item, speaker in zip(items, speakers))):
                         raise ValueError(f"{mapa_arquivos[chave]} mudou desde a exportação. Exporte novamente.")
                 if len(sources) != len(t_map[chave]) or source_placeholders != p_map[chave]:
                     raise ValueError(f"Estrutura ou placeholders de {mapa_arquivos[chave]} não correspondem à exportação.")

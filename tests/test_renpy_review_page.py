@@ -120,6 +120,34 @@ class ReviewPageTests(unittest.TestCase):
         self.assertTrue(self.page.save())
         self.assertIn("Revisão anterior.", path.read_text(encoding="utf-8"))
 
+    def test_neighbor_dialogue_context_is_independent_of_search_filter(self):
+        project, path = self.game("Context")
+        path.write_text(
+            'translate portuguese first:\n    # ana "Where?"\n    ana "Onde?"\n'
+            'translate portuguese middle:\n    # mc "There."\n    mc "Ali."\n'
+            'translate portuguese last:\n    # ana "I see."\n    ana "Entendi."\n'
+            'translate portuguese strings:\n    old "Save"\n    new "Salvar"\n',
+            encoding="utf-8",
+        )
+        self.page.show_document(load_game(project, "portuguese"))
+        self.page.model.stage({0: "Aonde?"})
+        self.addCleanup(self.page.model.drafts.clear)
+        self.page.search.setText("There.")
+        self.page.update_filter()
+        self.page.focus_row(1)
+        self.assertEqual(self.page.proxy.rowCount(), 1)
+        self.assertIn("Personagem: mc", self.page.location.text())
+        self.assertFalse(self.page.context.isHidden())
+        (_, previous, prev_text), (_, following, next_text) = self.page.context_fields
+        self.assertEqual(previous.text(), "Fala anterior · ana")
+        self.assertEqual(prev_text.toPlainText(), "Where?\nAonde?")
+        self.assertEqual(following.text(), "Próxima fala · ana")
+        self.assertEqual(next_text.toPlainText(), "I see.\nEntendi.")
+        self.page.search.clear()
+        self.page.update_filter()
+        self.page.focus_row(3)
+        self.assertTrue(self.page.context.isHidden())
+
     def test_no_warning_does_not_open_review_manual_or_automatic(self):
         project, _ = self.game("Test")
         _, txt = self.export(project, ("This is a sufficiently long untranslated line.", "Frase traduzida."))

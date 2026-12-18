@@ -59,7 +59,7 @@ def _check_cancel(cancel: threading.Event | None) -> None:
 def _worker_layout() -> tuple[int, int]:
     cpus = os.cpu_count() or 1
     if cpus >= 16:
-        return 4, 2
+        return 6, 2
     if cpus >= 8:
         return 2, 2
     return 1, min(4, cpus)

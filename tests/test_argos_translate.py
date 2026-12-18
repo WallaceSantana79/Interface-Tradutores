@@ -18,6 +18,13 @@ from translator_core.unofficial_translate import (
 
 
 class ArgosTests(unittest.TestCase):
+    def test_worker_layout_keeps_smaller_cpu_budgets(self):
+        from translator_core.argos_translate import _worker_layout
+
+        for cpus, expected in ((None, (1, 1)), (4, (1, 4)), (8, (2, 2)), (15, (2, 2)), (16, (6, 2)), (32, (6, 2))):
+            with self.subTest(cpus=cpus), patch("translator_core.argos_translate.os.cpu_count", return_value=cpus):
+                self.assertEqual(_worker_layout(), expected)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests")
         self.addCleanup(temp.cleanup)

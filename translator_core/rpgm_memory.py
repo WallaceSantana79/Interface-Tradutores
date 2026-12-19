@@ -25,10 +25,17 @@ def _digest(value) -> str:
 
 
 def memory_path(project: Path, data_dir: Path) -> Path | None:
-    try:
-        title = json.loads((data_dir / "System.json").read_bytes()).get("gameTitle")
-    except (OSError, ValueError, AttributeError):
-        return None
+    from . import rpgm_core, vxace_core
+
+    version = rpgm_core.detectar_versao_rpgm(project)
+    legacy = version in vxace_core.FORMATS
+    if legacy:
+        title = vxace_core.game_title(project, data_dir)
+    else:
+        try:
+            title = json.loads((data_dir / "System.json").read_bytes()).get("gameTitle")
+        except (OSError, ValueError, AttributeError):
+            return None
     if not isinstance(title, str):
         return None
     title = " ".join(title.casefold().split())
@@ -41,10 +48,18 @@ def memory_path(project: Path, data_dir: Path) -> Path | None:
     family = re.sub(r"[-_](?:v(?:er(?:sion)?)?[-_]?)?\d+(?:[-_.]\d+)+(?:[a-z]+)?(?:[-_].*)?$", "", family)
     family = re.sub(r"[-_](?:pc|win|windows|linux|mac|osx)$", "", family)
     label = re.sub(r"[^a-z0-9]+", "-", title).strip("-")[:56] or "game"
-    return memory_root() / f"{label}-{_digest([title, family])[:16]}.json"
+    identity = [title, family, version] if legacy else [title, family]
+    return memory_root() / f"{label}-{_digest(identity)[:16]}.json"
 
 
 def has_memory(project: Path) -> bool:
+    from . import rpgm_core, vxace_core
+
+    version = rpgm_core.detectar_versao_rpgm(project)
+    if version in vxace_core.FORMATS:
+        data_dir = vxace_core.data_dir(project, version)
+        path = memory_path(project, data_dir) if data_dir else None
+        return bool(path and path.is_file())
     for data_dir in (project / "www" / "data", project / "data", project):
         if (data_dir / "System.json").is_file():
             path = memory_path(project, data_dir)

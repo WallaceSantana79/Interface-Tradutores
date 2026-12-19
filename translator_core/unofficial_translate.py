@@ -269,7 +269,10 @@ def _export_fingerprint(source: Path) -> dict[str, str]:
     fingerprint = {}
     names = (EXPORT_PLAN_FILENAME, MAP_FILENAME, PLACEHOLDERS_FILENAME)
     if source.name == rpgm_core.TRANSLATIONS_FILENAME:
-        names = (rpgm_core.SAFE_EXPORT_FILENAME, rpgm_core.MAP_FILENAME, rpgm_core.PLACEHOLDERS_FILENAME)
+        plan = rpgm_core.VXACE_PLAN_FILENAME
+        if not (source.parent / plan).is_file():
+            plan = rpgm_core.SAFE_EXPORT_FILENAME
+        names = (plan, rpgm_core.MAP_FILENAME, rpgm_core.PLACEHOLDERS_FILENAME)
         if not all((source.parent / name).is_file() for name in names):
             raise ValueError("Gere uma nova exportação RPG Maker no app antes de traduzir.")
     for name in names:

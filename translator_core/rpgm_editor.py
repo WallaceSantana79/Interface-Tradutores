@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
-from . import rpgm_core as core, rpgm_memory
+from . import rpgm_core as core, rpgm_memory, vxace_core as rgss
 from .renpy_editor import ReviewDocument, ReviewIssue, ReviewRow, _raw, _stage
 from .utils import create_backup_snapshot
 
@@ -77,6 +77,7 @@ def _slots(content: str) -> dict[str, list[tuple[int, int]]]:
 
 
 def _context(name: str, path: tuple) -> tuple[str, str]:
+    name = Path(name).with_suffix(".json").name if Path(name).suffix in rgss.EXTENSIONS else name
     if len(path) == 5 and path[0] == "events" and path[-1] == "list":
         return f"Mapa {int(Path(name).stem[3:])} · Evento {path[1]} · Página {path[3] + 1}", repr(path)
     if name == "CommonEvents.json" and len(path) == 2 and path[-1] == "list":
@@ -89,11 +90,14 @@ def _context(name: str, path: tuple) -> tuple[str, str]:
 def load_txt(project: Path, _language: str, workspace: Path, txt: Path) -> RpgmReviewDocument:
     project, txt = project.resolve(), txt.resolve()
     doc = RpgmReviewDocument(project, "RPG Maker", txt)
-    paths = [workspace / name for name in (core.SAFE_EXPORT_FILENAME, core.MAP_FILENAME, core.PLACEHOLDERS_FILENAME)]
+    version = core.detectar_versao_rpgm(project)
+    legacy = version in rgss.FORMATS
+    plan_name = core.VXACE_PLAN_FILENAME if legacy else core.SAFE_EXPORT_FILENAME
+    paths = [workspace / name for name in (plan_name, core.MAP_FILENAME, core.PLACEHOLDERS_FILENAME)]
     for path in (txt, *paths):
         doc.originals[path] = path.read_bytes()
     manifest, mapping = (json.loads(doc.originals[path]) for path in paths[:2])
-    if manifest["project"] != str(project):
+    if manifest["project"] != str(project) or legacy and (manifest.get("version", "VX Ace") != version or manifest["files"] != mapping):
         raise ValueError("O plano RPG Maker pertence a outro projeto. Exporte novamente.")
     memory = manifest.get("memory")
     blocks = memory["blocks"] if memory is not None else None
@@ -104,7 +108,7 @@ def load_txt(project: Path, _language: str, workspace: Path, txt: Path) -> RpgmR
     if slots.keys() - mapping.keys():
         raise ValueError("O TXT contém blocos de outra exportação RPG Maker.")
     planned_tags = core.carregar_placeholders(paths[2])
-    data_dir = core.resolve_rpgm_data_dir(project)
+    data_dir = rgss.data_dir(project, version) if legacy else core.resolve_rpgm_data_dir(project)
     if data_dir is None:
         raise ValueError("A pasta de dados do RPG Maker não foi encontrada.")
     line_breaks = [match.end() for match in _NEWLINE.finditer(content)]
@@ -121,17 +125,18 @@ def load_txt(project: Path, _language: str, workspace: Path, txt: Path) -> RpgmR
     for key, name in mapping.items():
         if key not in keys:
             continue
-        path = core._safe_source_path(project, data_dir, name)
-        original = path.read_bytes()
+        if legacy:
+            if Path(name).suffix != rgss.FORMATS[version][0]:
+                raise ValueError("O tipo do arquivo não corresponde à versão do jogo.")
+            path, original = rgss._read(data_dir, name, scripts=bool(manifest.get("script_labels")))
+        else:
+            path = core._safe_source_path(project, data_dir, name)
+            original = path.read_bytes()
         digest = hashlib.sha256(original).hexdigest()
-        if digest != manifest["files"][name]:
+        if digest != (manifest["hashes"][key] if legacy else manifest["files"][name]):
             raise ValueError(f"{name} mudou desde a exportação. Exporte novamente.")
         doc.sources[name] = (path, digest)
-        if name == core.PLUGIN_LABELS_BLOCK:
-            _, data, _ = core._read_plugin_config(original)
-            targets, _ = core._collect_plugin_labels(data)
-        else:
-            targets = core._safe_text_targets(json.loads(original), name)
+        _, targets = _game_targets(name, original)
         if blocks is None:
             rows = [(t.protected_text, t.placeholders, "", None) for t in targets]
         else:
@@ -251,6 +256,8 @@ def _save_references(project: Path, workspace: Path, files: dict) -> None:
 
 
 def _game_targets(name: str, raw: bytes):
+    if Path(name).suffix in rgss.EXTENSIONS:
+        return rgss.review_targets(raw, name)
     if name == core.PLUGIN_LABELS_BLOCK:
         prefix, data, suffix = core._read_plugin_config(raw)
         return (prefix, data, suffix), core._collect_plugin_labels(data)[0]
@@ -274,6 +281,9 @@ class OriginalLink:
 def link_original(project: Path, workspace: Path, original: Path) -> OriginalLink:
     """Recover source text only when recognized slots and surrounding data agree."""
     project, original = project.resolve(), original.resolve()
+    version = core.detectar_versao_rpgm(project)
+    if version in rgss.FORMATS:
+        return _link_rgss_original(project, workspace, original, version)
     data = core.resolve_rpgm_data_dir(project)
     clean = core.resolve_rpgm_data_dir(original)
     if data is None or clean is None:
@@ -344,6 +354,43 @@ def link_original(project: Path, workspace: Path, original: Path) -> OriginalLin
     return OriginalLink(tuple(matched), texts, tuple(skipped))
 
 
+def _link_rgss_original(project: Path, workspace: Path, original: Path, version: str) -> OriginalLink:
+    data = rgss.data_dir(project, version)
+    clean = rgss.data_dir(original, version, reference=True)
+    if data is None or clean is None or clean.resolve() == data.resolve():
+        raise ValueError("Selecione uma cópia limpa ou um backup separado da mesma versão do jogo.")
+    references = _references(project, workspace)
+    matched, skipped, texts = [], [], 0
+    for path in sorted(data.glob("*" + rgss.FORMATS[version][0])):
+        name = path.name
+        if not rgss.supported_file(name, scripts=True):
+            continue
+        try:
+            _, live = rgss._read(data, name, scripts=True)
+            live_edits, live_targets = rgss.review_targets(live, name)
+            if not live_targets:
+                continue
+            clean_path, before = rgss._read(clean, name, scripts=True)
+            if path.samefile(clean_path):
+                raise ValueError("A referência não pode apontar para o arquivo do jogo.")
+            clean_edits, clean_targets = rgss.review_targets(before, name)
+            if [(t.context, t.placeholders) for t in live_targets] != [(t.context, t.placeholders) for t in clean_targets]:
+                raise ValueError("A estrutura dos textos não coincide.")
+            for target in (*live_targets, *clean_targets):
+                target.apply("__interface_tradutores_text__")
+            if rgss.serialize_review(name, live_edits, live) != rgss.serialize_review(name, clean_edits, before):
+                raise ValueError("Os dados fora dos textos não coincidem.")
+        except (OSError, ValueError):
+            skipped.append(name)
+            continue
+        references[name] = {"sha256": _digest(live), "rows": _reference_rows(name, clean_targets)}
+        matched.append(name)
+        texts += len(clean_targets)
+    if matched:
+        _save_references(project, workspace, references)
+    return OriginalLink(tuple(matched), texts, tuple(skipped))
+
+
 def capture_import_references(project: Path, workspace: Path, files: dict,
                               originals: dict[str, bytes]) -> None:
     references = _references(project, workspace)
@@ -367,19 +414,25 @@ def capture_import_references(project: Path, workspace: Path, files: dict,
 def load_game(project: Path, _language: str, workspace: Path) -> RpgmReviewDocument:
     project = project.resolve()
     doc = RpgmReviewDocument(project, "RPG Maker")
-    data_dir = core.resolve_rpgm_data_dir(project)
+    version = core.detectar_versao_rpgm(project)
+    legacy = version in rgss.FORMATS
+    data_dir = rgss.data_dir(project, version) if legacy else core.resolve_rpgm_data_dir(project)
     if data_dir is None:
         raise ValueError("A pasta de dados do RPG Maker não foi encontrada.")
     references = _references(project, workspace)
-    names = [path.name for path in sorted(data_dir.glob("*.json"))]
-    if core._plugin_config_path(project, data_dir):
+    names = ([path.name for path in sorted(data_dir.glob("*" + rgss.FORMATS[version][0])) if rgss.supported_file(path.name, scripts=True)]
+             if legacy else [path.name for path in sorted(data_dir.glob("*.json"))])
+    if not legacy and core._plugin_config_path(project, data_dir):
         names.append(core.PLUGIN_LABELS_BLOCK)
     for name in names:
         try:
-            path = core._safe_source_path(project, data_dir, name)
-            if path.is_symlink():
-                continue
-            blob = path.read_bytes()
+            if legacy:
+                path, blob = rgss._read(data_dir, name, scripts=True)
+            else:
+                path = core._safe_source_path(project, data_dir, name)
+                if path.is_symlink():
+                    continue
+                blob = path.read_bytes()
             _, targets = _game_targets(name, blob)
         except (OSError, ValueError, RecursionError):
             doc.issues.append(ReviewIssue(name, "Arquivo ignorado: formato ou caminho não reconhecido."))
@@ -412,6 +465,8 @@ def load_game(project: Path, _language: str, workspace: Path) -> RpgmReviewDocum
 
 
 def _serialize_game(name, parsed, original):
+    if Path(name).suffix in rgss.EXTENSIONS:
+        return rgss.serialize_review(name, parsed, original)
     if name != core.PLUGIN_LABELS_BLOCK:
         return _raw(json.dumps(parsed, ensure_ascii=False, separators=(",", ":")), original)
     prefix, data, suffix = parsed
@@ -435,7 +490,9 @@ def save_game_review(doc: RpgmReviewDocument, drafts: dict[int, str], workspace:
             raise ValueError("O texto selecionado é somente leitura.")
         validate_edit(row, value)
         by_file.setdefault(row.file, []).append((row, value))
-    data_dir = core.resolve_rpgm_data_dir(doc.project)
+    version = core.detectar_versao_rpgm(doc.project)
+    legacy = version in rgss.FORMATS
+    data_dir = rgss.data_dir(doc.project, version) if legacy else core.resolve_rpgm_data_dir(doc.project)
     if data_dir is None:
         raise ValueError("A pasta de dados do RPG Maker não foi encontrada.")
     staged, committed = [], []
@@ -444,9 +501,13 @@ def save_game_review(doc: RpgmReviewDocument, drafts: dict[int, str], workspace:
     try:
         for name, edits in by_file.items():
             path, digest = doc.sources[name]
-            if core._safe_source_path(doc.project, data_dir, name) != path or path.is_symlink():
+            if legacy:
+                resolved, original = rgss._read(data_dir, name, scripts=True)
+            else:
+                resolved = core._safe_source_path(doc.project, data_dir, name)
+                original = resolved.read_bytes()
+            if resolved != path or path.is_symlink():
                 raise ValueError(f"O caminho de {name} mudou.")
-            original = path.read_bytes()
             if _digest(original) != digest:
                 raise ValueError(f"{name} mudou fora do editor. O rascunho foi mantido.")
             parsed, targets = _game_targets(name, original)

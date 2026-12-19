@@ -110,7 +110,7 @@ class RpgmReportsTests(unittest.TestCase):
                 self.assertFalse(result.success)
                 self.assertIn(version, result.message)
                 result = importar("rpgm", project, self.ws, self.txt, criar_backup=True)
-                self.assertIn("ainda não é suportada", result.message)
+                self.assertIn("sem pacote", result.message)
         fake = self.root / "Fake"
         fake.mkdir()
         (fake / "Game.ini").write_bytes(b"[Game]\nTitle=Other")

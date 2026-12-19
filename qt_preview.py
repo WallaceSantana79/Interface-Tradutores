@@ -74,10 +74,14 @@ from translator_core.user_paths import downloads_directory
 from translator_core.rpgm_core import (
     SAFE_EXPORT_FILENAME as RPGM_SAFE_EXPORT, detectar_versao_rpgm, inspect_rpgm_plugin_labels,
     EXPORT_REPORT_FILENAME as RPGM_EXPORT_REPORT, IMPORT_REPORT_FILENAME as RPGM_IMPORT_REPORT,
-    rpgm_export_uses_only_memory, rpgm_unsupported_message,
+    rpgm_export_uses_only_memory, RGSS_VERSIONS, VXACE_PLAN_FILENAME as RPGM_RGSS_EXPORT,
 )
 from translator_core import rpgm_memory
 from translator_core import rpgm_backups, rpgm_editor
+from translator_core.vxace_core import (
+    NOTICE as VXACE_NOTICE, inspect_scripts as inspect_rgss_scripts,
+    set_overlay as set_rgss_overlay, validation_message as vxace_validation_message,
+)
 from translator_core.unity_core import detectar_tabelas_idioma_unity, set_unity_selected_table_for_project
 from translator_core.renpy_core import expected_new_counts_from_plan
 from translator_core.renpy_review import list_backups, list_history, record_history, restore_backup
@@ -836,8 +840,8 @@ class MainWindow(QMainWindow):
             if engine == "rpgm":
                 memory = rpgm_memory.has_memory(path)
             status = "Traduzido neste app" if entry.get("translated") else "Tradução não confirmada"
-            if engine == "rpgm" and rpgm_unsupported_message(version):
-                status = "Detectado · tradução ainda não suportada"
+            if engine == "rpgm" and version in RGSS_VERSIONS and vxace_validation_message(path, version):
+                status = "Detectado · requer dados soltos"
             item = QListWidgetItem(path.name)
             item.setData(Qt.UserRole, entry)
             item.setData(Qt.UserRole + 1, {
@@ -1294,15 +1298,18 @@ class MainWindow(QMainWindow):
     def update_translation_recovery(self) -> None:
         busy = any((self.export_thread, self.import_thread, self.translation_thread, self.lint_process))
         engine = self.engine_combo.currentData()
-        current = self._has_current_export()
+        raw = self.project_input.text().strip()
+        version = detectar_versao_rpgm(raw) if raw and engine == "rpgm" else None
+        unavailable = version in RGSS_VERSIONS and bool(vxace_validation_message(Path(raw), version))
+        current = self._has_current_export() and not unavailable
         renpy_export = current and engine == "renpy"
         has_progress = current and engine in ("renpy", "rpgm") and checkpoint_path_for(self.generated_path, self._recovery_provider()).is_file()
         self.argos_reuse_google.setEnabled(not busy and bool(renpy_export and checkpoint_path_for(self.generated_path).is_file()))
-        self.restore_translation_button.setEnabled(not busy and not current and bool(self.settings.value(f"translation/last_{engine}_export")))
+        self.restore_translation_button.setEnabled(not busy and not unavailable and not current and bool(self.settings.value(f"translation/last_{engine}_export")))
         self.export_pending_button.setEnabled(not busy and has_progress)
         self.import_pending_button.setEnabled(not busy and has_progress)
         self.translate_button.setEnabled(not busy and current and not self._rpgm_memory_only())
-        self.auto_button.setEnabled(not busy and bool(self.project_input.text().strip()))
+        self.auto_button.setEnabled(not busy and not unavailable and bool(raw))
 
     def restore_translation_export(self) -> None:
         if any((self.export_thread, self.import_thread, self.translation_thread, self.lint_process)) or self._has_current_export():
@@ -1393,7 +1400,7 @@ class MainWindow(QMainWindow):
             self.automatic_flow = False
             QMessageBox.warning(self, "Tradução", "Exporte o projeto e a engine selecionados com um serviço compatível.")
             return
-        if self.export_engine == "rpgm" and not (self.generated_path.parent / RPGM_SAFE_EXPORT).is_file():
+        if self.export_engine == "rpgm" and not self.has_rpgm_review_plan(self.export_project):
             self.automatic_flow = False
             QMessageBox.warning(self, "Tradução", "Gere uma nova exportação RPG Maker antes de usar o Argos.")
             return
@@ -1634,6 +1641,9 @@ class MainWindow(QMainWindow):
         self.rpgm_overlay_check = QCheckBox("Instalar overlay de diálogo RPG Maker")
         self.rpgm_overlay_check.setToolTip("Opcional: adiciona um plugin ao jogo. A tradução funciona sem ele.")
         layout.addWidget(self.rpgm_overlay_check)
+        self.rgss_remove_overlay = QPushButton("Remover overlay Ruby")
+        self.rgss_remove_overlay.clicked.connect(self.remove_rgss_overlay)
+        layout.addWidget(self.rgss_remove_overlay, alignment=Qt.AlignLeft)
         self.import_button = QPushButton("Validar e importar")
         self.import_button.setObjectName("primary")
         self.import_button.clicked.connect(self.start_import)
@@ -1837,12 +1847,30 @@ class MainWindow(QMainWindow):
     def current_rpgm_project(self) -> Path | None:
         raw = self.project_input.text().strip()
         if self.engine_combo.currentData() == "rpgm" and raw and Path(raw).is_dir():
-            if unsupported := rpgm_unsupported_message(detectar_versao_rpgm(raw)):
+            version = detectar_versao_rpgm(raw)
+            if version in RGSS_VERSIONS and (unsupported := vxace_validation_message(Path(raw), version)):
                 QMessageBox.warning(self, "RPG Maker", unsupported)
                 return None
             return Path(raw).resolve()
         QMessageBox.warning(self, "RPG Maker", "Selecione uma pasta de projeto RPG Maker na tela Projeto.")
         return None
+
+    def remove_rgss_overlay(self) -> None:
+        if self.review_operations_busy() or self.rpgm_review_page.thread is not None:
+            return
+        project = self.current_rpgm_project()
+        if project is None or detectar_versao_rpgm(project) not in RGSS_VERSIONS or not self.rpgm_review_page.confirm_leave():
+            return
+        if QMessageBox.question(self, "Remover overlay Ruby", "Feche o jogo e o editor antes de continuar. Remover somente o overlay do app?",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            backup = set_rgss_overlay(project, self.rpgm_review_workspace(), enable=False)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Remover overlay Ruby", str(exc))
+            return
+        self.rpgm_review_page.load(None, force=True)
+        QMessageBox.information(self, "Overlay Ruby", f"Overlay removido. Backup: {backup}" if backup else "Nenhum overlay do app estava instalado.")
 
     def open_rpgm_backups(self) -> None:
         if self.review_operations_busy():
@@ -2211,6 +2239,10 @@ class MainWindow(QMainWindow):
     def rpgm_review_workspace(self) -> Path:
         return engine_workspace_dir("rpgm", preview_workspace_root())
 
+    def has_rpgm_review_plan(self, project: str | None) -> bool:
+        legacy = project and detectar_versao_rpgm(project) in RGSS_VERSIONS
+        return (self.rpgm_review_workspace() / (RPGM_RGSS_EXPORT if legacy else RPGM_SAFE_EXPORT)).is_file()
+
     def link_rpgm_original(self) -> None:
         page = self.rpgm_review_page
         if self.review_operations_busy() or page.thread is not None:
@@ -2313,19 +2345,34 @@ class MainWindow(QMainWindow):
         raw = self.project_input.text().strip()
         is_rpgm = self.engine_combo.currentData() == "rpgm"
         version = detectar_versao_rpgm(raw) if raw and is_rpgm else None
-        unsupported = rpgm_unsupported_message(version)
+        legacy = version in RGSS_VERSIONS
+        unsupported = vxace_validation_message(Path(raw), version) if legacy else ""
         self.rpgm_version_status.setText(unsupported or (f"RPG Maker {version} detectado." if version else ""))
         self.rpgm_version_status.setVisible(bool(version))
         self.nav_buttons[PAGE_RPGM_REVIEW].setVisible(is_rpgm and not unsupported)
         self.rpgm_backup_button.setVisible(is_rpgm and not unsupported)
+        self.reuse_check.setVisible(self.engine_combo.currentData() == "renpy" or (is_rpgm and not unsupported))
+        self.rpgm_memory_button.setVisible(is_rpgm and not unsupported)
+        self.rpgm_overlay_check.setVisible(is_rpgm and not unsupported)
+        if self.rpgm_overlay_check.property("rgssProject") != (raw if legacy else ""):
+            self.rpgm_overlay_check.setProperty("rgssProject", raw if legacy else "")
+            self.rpgm_overlay_check.setChecked(False)
+        self.rpgm_overlay_check.setText("Instalar overlay Ruby (painel F6)" if legacy else "Instalar overlay de diálogo RPG Maker")
+        self.rgss_remove_overlay.setVisible(is_rpgm and legacy and not unsupported)
+        self.rpgm_review_button.setVisible(is_rpgm and not unsupported)
+        self.rpgm_export_hint.setText(VXACE_NOTICE if legacy else "RPG Maker MV/MZ: exporta diálogos, escolhas, termos padrão da interface e campos conhecidos.")
+        self.backup_check.setVisible(not legacy)
         self.export_button.setEnabled(not (unsupported or self.export_thread is not None or self.import_thread is not None))
         if unsupported:
             current = False
-        plugin_project = str(Path(raw).resolve()) if raw and is_rpgm and not unsupported else None
-        self.refresh_export_memory_preference(plugin_project)
+        report_project = str(Path(raw).resolve()) if raw and is_rpgm and not unsupported else None
+        plugin_project = report_project
+        self.plugin_labels_check.setText("Incluir rótulos Ruby reconhecidos" if legacy else "Incluir textos de plugins compatíveis")
+        self.plugin_labels_details.setText("Ver cobertura dos scripts Ruby" if legacy else "Ver cobertura dos plugins")
+        self.refresh_export_memory_preference(report_project)
         if plugin_project != self.plugin_labels_project:
             self.plugin_labels_project = plugin_project
-            self.plugin_label_coverage = inspect_rpgm_plugin_labels(plugin_project) if plugin_project else None
+            self.plugin_label_coverage = (inspect_rgss_scripts(Path(plugin_project)) if legacy else inspect_rpgm_plugin_labels(plugin_project)) if plugin_project else None
             previous = self.plugin_labels_check.blockSignals(True)
             self.plugin_labels_check.setChecked(bool(
                 self.plugin_label_coverage and self.plugin_label_coverage.supported
@@ -2344,8 +2391,8 @@ class MainWindow(QMainWindow):
                                      f"Projeto: {raw or '(não selecionado)'}" + (f"\n{unsupported}" if unsupported else ""))
         for button, filename in ((self.rpgm_export_report_button, RPGM_EXPORT_REPORT),
                                  (self.rpgm_import_report_button, RPGM_IMPORT_REPORT)):
-            button.setVisible(bool(plugin_project))
-            button.setEnabled(bool(plugin_project and (self.rpgm_review_workspace() / filename).is_file()))
+            button.setVisible(bool(report_project))
+            button.setEnabled(bool(report_project and (self.rpgm_review_workspace() / filename).is_file()))
         for widget in (self.open_export_button, self.open_export_folder_button, self.split_button, self.join_button):
             widget.setEnabled(current)
         if self.import_thread is None:
@@ -2504,7 +2551,8 @@ class MainWindow(QMainWindow):
         if not project or self.engine_combo.currentData() != "rpgm" or not Path(project).is_dir():
             self.rpgm_review_page.load(None, force=True)
             return
-        if unsupported := rpgm_unsupported_message(detectar_versao_rpgm(project)):
+        version = detectar_versao_rpgm(project)
+        if version in RGSS_VERSIONS and (unsupported := vxace_validation_message(Path(project), version)):
             self.rpgm_review_page.load(None, force=True)
             self.rpgm_review_page.status.setText(unsupported)
             return
@@ -2513,14 +2561,14 @@ class MainWindow(QMainWindow):
             return
         translated = self.translated_input.text().strip()
         if (not self._has_current_export() or self.export_engine != "rpgm" or not translated
-                or not Path(translated).is_file() or not (self.rpgm_review_workspace() / RPGM_SAFE_EXPORT).is_file()):
+                or not Path(translated).is_file() or not self.has_rpgm_review_plan(project)):
             self.rpgm_review_page.load(None, force=True)
             return
         self.rpgm_review_page.load((Path(self.export_project).resolve(), "RPG Maker", self.rpgm_review_workspace(),
                                    Path(translated).resolve()), force=True)
 
     def confirm_rpgm_review(self, project: str, translated: str) -> bool:
-        if not (self.rpgm_review_workspace() / RPGM_SAFE_EXPORT).is_file():
+        if not self.has_rpgm_review_plan(project):
             return True
         try:
             doc = rpgm_editor.load_txt(Path(project), "RPG Maker", self.rpgm_review_workspace(), Path(translated))
@@ -2600,7 +2648,13 @@ class MainWindow(QMainWindow):
         if not translated or not Path(translated).is_file():
             QMessageBox.warning(self, "TXT traduzido", "Selecione um arquivo TXT válido.")
             return
-        rpgm_review = self.export_engine == "rpgm" and (self.rpgm_review_workspace() / RPGM_SAFE_EXPORT).is_file()
+        version = detectar_versao_rpgm(project) if self.export_engine == "rpgm" else None
+        if version in RGSS_VERSIONS:
+            if QMessageBox.question(self, f"Importar {version}",
+                                    "Feche o jogo e o editor antes de importar. Um backup dos arquivos alterados será criado.",
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+        rpgm_review = self.export_engine == "rpgm" and self.has_rpgm_review_plan(project)
         if rpgm_review and not self.confirm_rpgm_review(project, translated):
             return
         try:
@@ -3098,7 +3152,9 @@ class MainWindow(QMainWindow):
             self.show_page(1)
             return
         engine = str(self.engine_combo.currentData())
-        if engine == "rpgm" and (unsupported := rpgm_unsupported_message(detectar_versao_rpgm(project))):
+        version = detectar_versao_rpgm(project) if engine == "rpgm" else None
+        unsupported = vxace_validation_message(Path(project), version) if version in RGSS_VERSIONS else ""
+        if unsupported:
             self.automatic_flow = False
             QMessageBox.warning(self, "RPG Maker", unsupported)
             return

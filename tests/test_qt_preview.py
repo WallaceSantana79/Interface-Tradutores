@@ -266,7 +266,7 @@ class PreviewExportTests(unittest.TestCase):
                         self.assertEqual(window.translated_input.text(), "")
                         window.translate_button.click()
                         wait_for_idle(window, "translation_thread")
-                        self.assertTrue(window.translated_input.text().endswith(".argos_ptbr.txt"))
+                        self.assertTrue(window.translated_input.text().endswith(".argos_ptbr.txt"), window.translation_status.text())
                         window.import_button.click()
                         wait_for_idle(window, "import_thread")
                         update = root / "MZ game-v0.2" / "data"
@@ -331,12 +331,80 @@ class PreviewExportTests(unittest.TestCase):
                     window.remember_project(str(project), "rpgm")
                     card = window.library.item(0).data(Qt.UserRole + 1)
                     self.assertEqual(card["engine"].split(), ["RPGM", "VX", "Ace"])
-                    self.assertIn("não suportada", card["status"])
+                    self.assertIn("dados soltos", card["status"])
                     window.engine_combo.setCurrentIndex(window.engine_combo.findData("rpgm"))
                     window.project_input.setText(str(project))
                     self.assertIn("VX Ace", window.rpgm_version_status.text())
                     self.assertFalse(window.export_button.isEnabled())
                     self.assertTrue(window.rpgm_export_report_button.isHidden())
+                finally:
+                    window.close()
+                    app.processEvents()
+
+    def test_vxace_project_exposes_argos_memory_and_review(self) -> None:
+        from test_vxace import fake_project
+
+        app = QApplication.instance() or QApplication([])
+
+        def wait_for_idle(window, field):
+            thread = getattr(window, field)
+            self.assertIsNotNone(thread)
+            loop = QEventLoop()
+            thread.finished.connect(loop.quit)
+            QTimer.singleShot(8000, loop.quit)
+            loop.exec()
+            app.processEvents()
+            self.assertIsNone(getattr(window, field))
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            root = Path(tmp)
+            project = fake_project(root / "VX Ace project")
+            settings = QSettings(str(root / "settings.ini"), QSettings.IniFormat)
+            with patch("qt_preview.QSettings", return_value=settings), patch("qt_preview.preview_workspace_root", return_value=root / "work"), patch.dict(
+                os.environ, {"INTERFACE_TRADUTORES_MEMORY_DIR": str(root / "memory")}
+            ):
+                window = MainWindow()
+                try:
+                    window.engine_combo.setCurrentIndex(window.engine_combo.findData("rpgm"))
+                    window.project_input.setText(str(project))
+                    self.assertIn("VX Ace", window.rpgm_version_status.text())
+                    self.assertTrue(window.export_button.isEnabled())
+                    self.assertTrue(window.auto_button.isEnabled())
+                    self.assertFalse(window.translate_button.isEnabled())
+                    for widget in (window.backup_check,):
+                        self.assertTrue(widget.isHidden())
+                    self.assertIn("Ruby", window.rpgm_overlay_check.text())
+                    self.assertFalse(window.rpgm_overlay_check.isHidden())
+                    self.assertFalse(window.reuse_check.isHidden())
+                    self.assertFalse(window.rpgm_review_button.isHidden())
+                    self.assertFalse(window.rpgm_backup_button.isHidden())
+                    self.assertFalse(window.rpgm_export_report_button.isHidden())
+                    with patch("qt_preview.QMessageBox.question", return_value=QMessageBox.Yes), patch(
+                        "qt_preview.QMessageBox.information"
+                    ), patch("qt_preview.QMessageBox.critical") as failure, patch(
+                        "qt_preview.QMessageBox.warning", return_value=QMessageBox.Yes
+                    ) as warning, patch(
+                        "qt_preview.model_ready", return_value=True
+                    ), patch("translator_core.argos_translate._make_translator",
+                             return_value=lambda lines: [line.replace("Potion", "Pocao") for line in lines]):
+                        window.export_button.click()
+                        wait_for_idle(window, "export_thread")
+                        self.assertTrue(window.rpgm_export_report_button.isEnabled())
+                        self.assertTrue(window.translate_button.isEnabled())
+                        window.translate_button.click()
+                        wait_for_idle(window, "translation_thread")
+                        self.assertTrue(window.translated_input.text().endswith(".argos_ptbr.txt"), window.translation_status.text())
+                        window.import_button.click()
+                        wait_for_idle(window, "import_thread")
+                        self.assertTrue(window.rpgm_import_report_button.isEnabled())
+                        self.assertTrue(window.open_imported_game_button.isEnabled())
+                        self.assertIn(b"Pocao", (project / "Data/Items.rvdata2").read_bytes())
+                        window.rpgm_review_game_button.click()
+                        wait_for_idle(window.rpgm_review_page, "thread")
+                        page = window.rpgm_review_page
+                        self.assertEqual((page.original.toPlainText(), page.translation.toPlainText()), ("Potion", "Pocao"))
+                        failure.assert_not_called()
+                        warning.assert_not_called()
                 finally:
                     window.close()
                     app.processEvents()

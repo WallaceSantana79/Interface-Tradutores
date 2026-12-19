@@ -21,6 +21,7 @@ PLACEHOLDERS_FILENAME = "rpgm_placeholders.txt"
 MAP_FILENAME = "rpgm_mapa_arquivos.json"
 IMPORT_LOG_FILENAME = "rpgm_import_log.txt"
 SAFE_EXPORT_FILENAME = "rpgm_safe_export.json"
+VXACE_PLAN_FILENAME = "vxace_export_plan.json"
 EXPORT_REPORT_FILENAME = "rpgm_export_report.json"
 IMPORT_REPORT_FILENAME = "rpgm_import_report.json"
 PLUGIN_LABELS_BLOCK = "js/plugins.js"
@@ -30,7 +31,7 @@ _PLACEHOLDER_TOKEN_RE = re.compile(r"\[PLACEHOLDER_\d+\]")
 _LEGACY_DATA = {".rxdata": "XP", ".rvdata": "VX", ".rvdata2": "VX Ace"}
 _LEGACY_PROJECTS = {".rxproj": "XP", ".rvproj": "VX", ".rvproj2": "VX Ace"}
 _LEGACY_PACKAGES = {".rgssad": "XP", ".rgss2a": "VX", ".rgss3a": "VX Ace"}
-_LEGACY_VERSIONS = frozenset(_LEGACY_DATA.values())
+RGSS_VERSIONS = frozenset(_LEGACY_DATA.values())
 _SAFE_DATA_FILES = frozenset({
     "Actors.json", "Armors.json", "Classes.json", "Enemies.json", "Items.json", "Skills.json",
     "States.json", "Weapons.json", "System.json", "CommonEvents.json", "Troops.json",
@@ -333,12 +334,6 @@ def detectar_versao_rpgm(project_dir: str | Path) -> str | None:
         if len(versions) > 1:
             return None
     return None
-
-
-def rpgm_unsupported_message(version: str | None) -> str:
-    if version in _LEGACY_VERSIONS:
-        return f"RPG Maker {version} detectado. A tradução desta versão ainda não é suportada; use um jogo MV ou MZ."
-    return ""
 
 
 def _write_report(workspace: Path, filename: str, report: dict, warnings: list[str]) -> Path | None:
@@ -814,6 +809,7 @@ def proteger_placeholders(texto: str) -> tuple[str, list[str]]:
     pattern = (
         r"(\\[A-Za-z_]+(?:\[[^\]]+\])?|"
         r"\\[\\><\^._\|!\$\{\}\[\]]|"
+        r"%(?:\d+\$)?[-+#0 ]*\d*(?:\.\d+)?[sdifxX](?![A-Za-z_])|%%|"
         r"%\d+|%(?:weatherIcon|weekday|weather|month|year|day)\b|"
         r"[<>].*?[<>]|\r\n|[\r\n])"
     )
@@ -1743,8 +1739,11 @@ def _resolve_rpgm_mapped_file(data_dir: Path, stored_path: str) -> tuple[Path | 
 def exportar_rpgm(project_dir: str | Path, workspace_dir: str | Path, *, safe_only: bool = False,
                  plugin_labels: bool = False, use_translation_memory: bool = False) -> JobResult:
     project = Path(project_dir)
-    if unsupported := rpgm_unsupported_message(detectar_versao_rpgm(project)):
-        return JobResult(False, unsupported)
+    version = detectar_versao_rpgm(project)
+    if version in RGSS_VERSIONS:
+        from .vxace_core import export
+
+        return export(project, Path(workspace_dir), use_translation_memory=use_translation_memory, script_labels=plugin_labels)
     workspace = ensure_directory(workspace_dir)
 
     if not project.exists():
@@ -1907,6 +1906,7 @@ def exportar_rpgm(project_dir: str | Path, workspace_dir: str | Path, *, safe_on
         json.dump(mapa_arquivos, f_map, indent=4, ensure_ascii=False)
 
     manifest = workspace / SAFE_EXPORT_FILENAME
+    (workspace / VXACE_PLAN_FILENAME).unlink(missing_ok=True)
     generated = [translations_path, placeholders_path, map_path]
     report = None
     if safe_only:
@@ -1933,7 +1933,10 @@ def exportar_rpgm(project_dir: str | Path, workspace_dir: str | Path, *, safe_on
 
 def rpgm_export_uses_only_memory(workspace: Path) -> bool:
     try:
-        blocks = json.loads((workspace / SAFE_EXPORT_FILENAME).read_bytes())["memory"]["blocks"]
+        plan = workspace / VXACE_PLAN_FILENAME
+        if not plan.is_file():
+            plan = workspace / SAFE_EXPORT_FILENAME
+        blocks = json.loads(plan.read_bytes())["memory"]["blocks"]
         return bool(blocks) and all(row[3] is not None for rows in blocks.values() for row in rows)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
         return False
@@ -1948,8 +1951,11 @@ def importar_rpgm(
     install_overlay: bool = False,
 ) -> JobResult:
     project = Path(project_dir)
-    if unsupported := rpgm_unsupported_message(detectar_versao_rpgm(project)):
-        return JobResult(False, unsupported)
+    version = detectar_versao_rpgm(project)
+    if version in RGSS_VERSIONS:
+        from .vxace_core import import_file
+
+        return import_file(project, Path(workspace_dir), Path(translated_txt_path), install_overlay=install_overlay)
     workspace = ensure_directory(workspace_dir)
     translated_path = Path(translated_txt_path)
     placeholders_path = workspace / PLACEHOLDERS_FILENAME
@@ -1977,6 +1983,8 @@ def importar_rpgm(
         mapa_arquivos: dict[str, str] = json.load(f_map)
 
     safe_manifest = workspace / SAFE_EXPORT_FILENAME
+    if (workspace / VXACE_PLAN_FILENAME).is_file():
+        return JobResult(False, "O workspace RPG Maker contém uma exportação XP/VX/VX Ace. Exporte novamente o projeto atual.")
     safe_only = safe_manifest.is_file()
     plugin_config = None
     memory_plan = None

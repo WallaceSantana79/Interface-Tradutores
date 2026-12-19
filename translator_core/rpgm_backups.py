@@ -10,6 +10,7 @@ from pathlib import Path
 from . import rpgm_core as core
 from .renpy_editor import _stage
 from .utils import create_backup_snapshot, rpgm_backup_identity
+from . import vxace_core as rgss
 
 
 _BACKUP_NAME = re.compile(r"rpgm_(\d{8}_\d{6})(?:_(\d+))?")
@@ -76,10 +77,12 @@ def restore_backup(workspace: Path, project: Path, backup: Path, selected: list[
     snapshot = _manifest(workspace, project, backup, rpgm_backup_identity(project))
     if not selected or len(set(selected)) != len(selected) or not set(selected) <= snapshot.files.keys():
         raise ValueError("Selecione arquivos válidos deste backup.")
-    data = core.resolve_rpgm_data_dir(project)
+    version = core.detectar_versao_rpgm(project)
+    legacy = version in rgss.FORMATS
+    data = rgss.data_dir(project, version) if legacy else core.resolve_rpgm_data_dir(project)
     if data is None:
         raise ValueError("A pasta de dados RPG Maker não foi encontrada.")
-    runtime = core.resolve_rpgm_runtime_root(project)
+    runtime = None if legacy else core.resolve_rpgm_runtime_root(project)
     plugin_paths = (runtime / "js/plugins.js", runtime / "js/plugins" / core.OVERLAY_PLUGIN_FILENAME) if runtime else ()
     staged, committed = [], []
     safety = None
@@ -88,7 +91,9 @@ def restore_backup(workspace: Path, project: Path, backup: Path, selected: list[
             dst = _local_file(project, relative)
             data_json = (dst.is_relative_to(data) and dst.suffix.lower() == ".json"
                          and not {"save", "saves"}.intersection(part.lower() for part in dst.relative_to(data).parts[:-1]))
-            if not data_json and dst not in plugin_paths:
+            allowed = (dst.parent == data and dst.suffix == rgss.FORMATS[version][0] and rgss.supported_file(dst.name, scripts=True)
+                       if legacy else data_json or dst in plugin_paths)
+            if not allowed:
                 raise ValueError(f"O arquivo não faz parte dos dados de tradução: {relative}")
             saved = _local_file(snapshot.path, relative).read_bytes()
             if hashlib.sha256(saved).hexdigest() != snapshot.files[relative]:

@@ -14,6 +14,24 @@ def ensure_directory(path: str | Path) -> Path:
 
 
 def rpgm_backup_identity(project: Path) -> dict:
+    system_dir = project if project.name.lower() == "data" else project / "Data"
+    for extension, version in ((".rxdata", "XP"), (".rvdata", "VX"), (".rvdata2", "VX Ace")):
+        binary_system = system_dir / ("System" + extension)
+        if not binary_system.is_file() or binary_system.is_symlink() or not binary_system.resolve().is_relative_to(project):
+            continue
+        from .vxace_marshal import Reader
+
+        try:
+            if binary_system.stat().st_size <= 4 * 1024 * 1024:
+                system = Reader(binary_system.read_bytes()).parse()
+                if system.name == "RPG::System":
+                    return {key: item.text(legacy_utf8=version != "VX Ace") if kind == b'"' else item.data
+                            for attr, key, kind in (("@version_id", "versionId", b"i"), ("@game_title", "gameTitle", b'"'))
+                            if (item := system.attrs.get(attr)) is not None and item.kind == kind
+                            and (kind != b'"' or item.text(legacy_utf8=version != "VX Ace") is not None)} | {"format": version}
+        except (OSError, ValueError, RecursionError):
+            pass
+        return {"format": version}
     for root in (project / "www/data", project / "data", project):
         path = root / "System.json"
         if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(project):

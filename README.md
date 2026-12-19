@@ -96,9 +96,11 @@ Para executar o app distribuído no Linux, rode o binário `InterfaceTradutores`
 
 Na Visão geral, a biblioteca permite adicionar pastas de jogos, alternar entre grade e lista e atualizar a busca. O duplo clique tenta abrir o jogo.
 
-Nos jogos RPG Maker, a biblioteca mostra o tipo e a versão da engine disponíveis no script do jogo (por exemplo, `RPGM MZ 1.10.0`). O fluxo RPGM trabalha com os JSON de MV/MZ. **Instalar overlay de diálogo RPG Maker** é opcional e vem desmarcado. Se uma exportação antiga não passar na validação de quantidade ou placeholders, gere um TXT novo antes de importar.
+Nos jogos RPG Maker, a biblioteca mostra a geração e, quando identificável, a versão da engine (por exemplo, `RPGM MZ 1.10.0`). Para MV/MZ, o app trabalha com os JSON do jogo. **Instalar overlay de diálogo RPG Maker** é opcional e vem desmarcado. Se uma exportação antiga não passar na validação de quantidade ou placeholders, gere um TXT novo antes de importar.
 
-A biblioteca e a tela **Projeto** também identificam RPG Maker **XP**, **VX** e **VX Ace** por arquivos característicos do projeto. Essas três versões são apenas detectadas: a tradução continua restrita a **MV/MZ**.
+**XP, VX e VX Ace** compartilham com MV/MZ o fluxo de exportação, Argos offline, memória, revisão, backups e relatórios. O suporte é experimental e exige dados soltos: `Data/System.rxdata` (XP), `Data/System.rvdata` (VX) ou `Data/System.rvdata2` (VX Ace), sem pacote fechado. Feche o jogo e o editor antes de gravar. O backup é obrigatório, e imagens e saves ficam intactos.
+
+Para XP, VX e VX Ace, a quebra automática só acrescenta linhas quando há espaço na caixa de diálogo sem deslocar escolhas. O relatório aponta falas que precisam de conferência no jogo. **Incluir rótulos Ruby reconhecidos** é opcional e não traduz scripts inteiros. **Instalar overlay Ruby** é opcional: no jogo, use **F6** para abrir ou fechar o painel e **F7** para ajustar a fonte enquanto o painel estiver aberto. Para desfazer, use **Remover overlay Ruby** na tela Importar. MV/MZ continuam usando o overlay e os plugins JavaScript.
 
 O fluxo RPG Maker no app exporta diálogos, escolhas, campos conhecidos de banco de dados e os termos padrão de interface de `System.json`. Não traduz scripts nem comandos de plugins por heurística. Use o TXT manualmente ou escolha **Argos** para traduzir inglês → PT-BR offline, com progresso retomável. O app verifica se os arquivos de origem continuam iguais aos da exportação antes de aplicar.
 

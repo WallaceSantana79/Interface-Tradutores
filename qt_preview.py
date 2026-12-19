@@ -73,9 +73,11 @@ from translator_core.unofficial_translate import (
 from translator_core.user_paths import downloads_directory
 from translator_core.rpgm_core import (
     SAFE_EXPORT_FILENAME as RPGM_SAFE_EXPORT, detectar_versao_rpgm, inspect_rpgm_plugin_labels,
-    rpgm_export_uses_only_memory,
+    EXPORT_REPORT_FILENAME as RPGM_EXPORT_REPORT, IMPORT_REPORT_FILENAME as RPGM_IMPORT_REPORT,
+    rpgm_export_uses_only_memory, rpgm_unsupported_message,
 )
 from translator_core import rpgm_memory
+from translator_core import rpgm_backups, rpgm_editor
 from translator_core.unity_core import detectar_tabelas_idioma_unity, set_unity_selected_table_for_project
 from translator_core.renpy_core import expected_new_counts_from_plan
 from translator_core.renpy_review import list_backups, list_history, record_history, restore_backup
@@ -98,6 +100,7 @@ PAGE_IMPORT = 4
 PAGE_MEMORY = 5
 PAGE_SETTINGS = 6
 PAGE_REVIEW = 7
+PAGE_RPGM_REVIEW = 8
 CHECKPOINT_PROVIDERS = (GOOGLE_JSON, ARGOS_LOCAL, CHROME_LOCAL)
 ENGINE_PROVIDERS = {"renpy": ("ollama", *CHECKPOINT_PROVIDERS), "rpgm": (ARGOS_LOCAL,), "unity": ("ollama",)}
 
@@ -161,6 +164,8 @@ def scan_game_folders(folders: list[str]) -> tuple[list[tuple[str, str]], list[s
                 if (child / "renpy").is_dir() and (child / "game").is_dir():
                     engine = "renpy"
                 elif (child / "www" / "data" / "System.json").is_file() or (child / "data" / "System.json").is_file():
+                    engine = "rpgm"
+                elif detectar_versao_rpgm(child):
                     engine = "rpgm"
                 elif any(p.is_dir() and p.name.lower().endswith("_data") for p in child.iterdir()):
                     engine = "unity"
@@ -631,6 +636,7 @@ class MainWindow(QMainWindow):
             ("Memórias", self._build_memory_page()),
             ("Configurações", self._build_settings_page()),
             ("Revisão Ren'Py", self._build_review_page()),
+            ("Revisão RPG Maker", self._build_rpgm_review_page()),
         ]
         for index, (label, page) in enumerate(pages):
             button = QPushButton(label)
@@ -640,6 +646,7 @@ class MainWindow(QMainWindow):
             self.nav_buttons.append(button)
             self.stack.addWidget(page)
         sidebar_layout.insertWidget(sidebar_layout.indexOf(self.nav_buttons[5]), self.nav_buttons[PAGE_REVIEW])
+        sidebar_layout.insertWidget(sidebar_layout.indexOf(self.nav_buttons[5]), self.nav_buttons[PAGE_RPGM_REVIEW])
         sidebar_layout.addStretch()
         preview_note = QLabel("Ren'Py · RPG Maker · Unity")
         preview_note.setObjectName("muted")
@@ -829,6 +836,8 @@ class MainWindow(QMainWindow):
             if engine == "rpgm":
                 memory = rpgm_memory.has_memory(path)
             status = "Traduzido neste app" if entry.get("translated") else "Tradução não confirmada"
+            if engine == "rpgm" and rpgm_unsupported_message(version):
+                status = "Detectado · tradução ainda não suportada"
             item = QListWidgetItem(path.name)
             item.setData(Qt.UserRole, entry)
             item.setData(Qt.UserRole + 1, {
@@ -973,6 +982,10 @@ class MainWindow(QMainWindow):
         project_tools.addStretch()
         renpy_layout.addLayout(project_tools)
         layout.addWidget(self.renpy_controls)
+        self.rpgm_version_status = QLabel()
+        self.rpgm_version_status.setWordWrap(True)
+        self.rpgm_version_status.setObjectName("muted")
+        layout.addWidget(self.rpgm_version_status)
         self.engine_combo.currentIndexChanged.connect(self.refresh_project_engine_controls)
         self.refresh_project_engine_controls()
         go = QPushButton("Continuar para exportação")
@@ -1054,6 +1067,9 @@ class MainWindow(QMainWindow):
         self.export_status.setWordWrap(True)
         self.export_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.export_status)
+        self.rpgm_export_report_button = QPushButton("Ver cobertura da exportação")
+        self.rpgm_export_report_button.clicked.connect(lambda: self.show_rpgm_report(importing=False))
+        layout.addWidget(self.rpgm_export_report_button, alignment=Qt.AlignLeft)
         self.open_export_button = QPushButton("Abrir TXT gerado")
         self.open_export_button.setEnabled(False)
         self.open_export_button.clicked.connect(self.open_export)
@@ -1600,6 +1616,13 @@ class MainWindow(QMainWindow):
         browse.clicked.connect(self.pick_translated_txt)
         row.addWidget(browse)
         layout.addLayout(row)
+        self.rpgm_review_button = QPushButton("Revisar TXT RPG Maker")
+        self.rpgm_review_button.clicked.connect(self.open_rpgm_txt_review)
+        layout.addWidget(self.rpgm_review_button, alignment=Qt.AlignLeft)
+        self.rpgm_review_game_button = QPushButton("Revisar textos no jogo")
+        self.rpgm_review_game_button.clicked.connect(self.open_rpgm_game_review)
+        self.rpgm_review_game_button.hide()
+        layout.addWidget(self.rpgm_review_game_button, alignment=Qt.AlignLeft)
         self.backup_check = QCheckBox("Criar backup dos arquivos do jogo antes de importar")
         self.backup_check.setChecked(self.settings.value("import/create_backup", True, type=bool))
         self.backup_check.toggled.connect(lambda checked: self.settings.setValue("import/create_backup", checked))
@@ -1624,9 +1647,15 @@ class MainWindow(QMainWindow):
         self.open_import_log_button.setEnabled(False)
         self.open_import_log_button.clicked.connect(self.open_import_log)
         layout.addWidget(self.open_import_log_button, alignment=Qt.AlignLeft)
+        self.rpgm_import_report_button = QPushButton("Ver relatório da importação")
+        self.rpgm_import_report_button.clicked.connect(lambda: self.show_rpgm_report(importing=True))
+        layout.addWidget(self.rpgm_import_report_button, alignment=Qt.AlignLeft)
         tools_row = QHBoxLayout()
         self.backup_manager_button = QPushButton("Backups Ren'Py")
         self.backup_manager_button.clicked.connect(self.open_renpy_backups)
+        self.rpgm_backup_button = QPushButton("Backups RPG Maker")
+        self.rpgm_backup_button.clicked.connect(self.open_rpgm_backups)
+        tools_row.addWidget(self.rpgm_backup_button)
         self.history_button = QPushButton("Histórico Ren'Py")
         self.history_button.clicked.connect(self.open_renpy_history)
         self.lint_button = QPushButton("Verificar scripts (Lint)")
@@ -1650,6 +1679,79 @@ class MainWindow(QMainWindow):
     def open_import_log(self) -> None:
         if self.import_log_path and Path(self.import_log_path).is_file():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.import_log_path)))
+
+    def show_rpgm_report(self, *, importing: bool) -> None:
+        project = self.current_rpgm_project()
+        if project is None:
+            return
+        path = self.rpgm_review_workspace() / (RPGM_IMPORT_REPORT if importing else RPGM_EXPORT_REPORT)
+        title = "Relatório da importação RPG Maker" if importing else "Cobertura da exportação RPG Maker"
+        try:
+            report = json.loads(path.read_bytes())
+            if report.get("project") != str(project):
+                raise ValueError("O último relatório pertence a outro jogo.")
+        except (OSError, ValueError, AttributeError) as exc:
+            QMessageBox.warning(self, title, f"Nenhum relatório disponível para este projeto.\n{exc}")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.resize(970, 530)
+        layout = QVBoxLayout(dialog)
+        if importing:
+            keys = ("applied", "changed", "reused", "status")
+            headers = ("Conferidos", "Alterados", "Da memória", "Resultado")
+            summary = (f"Conferidos: {report['applied']} · Alterados: {report['changed']} · Da memória: {report['reused']}. "
+                       "Textos idênticos ao original contam como conferidos, não como alterados.")
+            notes = report["warnings"]
+        else:
+            keys = ("total", "new", "reused", "status")
+            headers = ("Reconhecidos", "No TXT", "Da memória", "Cobertura")
+            summary = f"Reconhecidos: {report['total']} · No TXT: {report['new']} · Da memória: {report['reused']}."
+            plugins = report["plugins"]
+            notes = [f"Plugins: {plugins['status']}."]
+            for field, label in (("included", "Incluídos"), ("eligible_not_selected", "Compatíveis não selecionados"),
+                                 ("skipped", "Ativos sem campos reconhecidos")):
+                if plugins.get(field):
+                    notes.append(f"{label}: {', '.join(plugins[field])}.")
+            notes.append("Scripts, imagens e textos não reconhecidos não entram na contagem.")
+        label = QLabel(summary)
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        table = QTableWidget(len(report["files"]), len(headers) + 1)
+        table.setHorizontalHeaderLabels(("Arquivo", *headers))
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        table.horizontalHeader().setSectionResizeMode(len(headers), QHeaderView.Stretch)
+        for row, item in enumerate(report["files"]):
+            warnings = "\n".join(item.get("warnings", []))
+            for column, value in enumerate((item["path"], *(item[key] for key in keys))):
+                cell = QTableWidgetItem()
+                cell.setData(Qt.DisplayRole, value)
+                if warnings:
+                    cell.setToolTip(warnings)
+                table.setItem(row, column, cell)
+            if warnings:
+                table.item(row, len(headers)).setText(f"{item['status']} · aviso")
+        table.setSortingEnabled(True)
+        layout.addWidget(table, 1)
+        if importing:
+            detail = QLabel("Selecione um arquivo para ver os avisos dele.")
+            detail.setTextFormat(Qt.PlainText)
+            detail.setWordWrap(True)
+            table.currentItemChanged.connect(lambda cell, _: detail.setText(
+                cell.toolTip() or "Nenhum aviso neste arquivo." if cell else "Selecione um arquivo para ver os avisos dele."))
+            layout.addWidget(detail)
+        if notes:
+            notes_list = QListWidget()
+            notes_list.setWordWrap(True)
+            notes_list.setMaximumHeight(120)
+            notes_list.addItems(notes)
+            layout.addWidget(notes_list)
+        open_file = QPushButton("Abrir relatório JSON")
+        open_file.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))))
+        layout.addWidget(open_file, alignment=Qt.AlignLeft)
+        dialog.exec()
+        dialog.deleteLater()
 
     def open_renpy_history(self) -> None:
         project = self.renpy_project()
@@ -1731,6 +1833,81 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(dialog, "Falha na restauração", str(exc))
         button.clicked.connect(restore_selected)
         dialog.exec()
+
+    def current_rpgm_project(self) -> Path | None:
+        raw = self.project_input.text().strip()
+        if self.engine_combo.currentData() == "rpgm" and raw and Path(raw).is_dir():
+            if unsupported := rpgm_unsupported_message(detectar_versao_rpgm(raw)):
+                QMessageBox.warning(self, "RPG Maker", unsupported)
+                return None
+            return Path(raw).resolve()
+        QMessageBox.warning(self, "RPG Maker", "Selecione uma pasta de projeto RPG Maker na tela Projeto.")
+        return None
+
+    def open_rpgm_backups(self) -> None:
+        if self.review_operations_busy():
+            QMessageBox.warning(self, "Backups RPG Maker", "Aguarde a operação atual terminar.")
+            return
+        project = self.current_rpgm_project()
+        if project is None or not self.rpgm_review_page.confirm_leave():
+            return
+        workspace = self.rpgm_review_workspace()
+        backups = rpgm_backups.list_backups(workspace, project)
+        if not backups:
+            QMessageBox.information(self, "Backups RPG Maker",
+                                    "Nenhum backup identificado para este projeto. Backups antigos não são restaurados automaticamente.")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Backups RPG Maker")
+        dialog.resize(660, 420)
+        layout = QVBoxLayout(dialog)
+        project_label = QLabel(str(project))
+        project_label.setTextFormat(Qt.PlainText)
+        project_label.setWordWrap(True)
+        layout.addWidget(project_label)
+        snapshots = QComboBox()
+        for backup in backups:
+            snapshots.addItem(f"{backup.path.name} · {backup.operation} · {len(backup.files)} arquivo(s)")
+        layout.addWidget(snapshots)
+        layout.addWidget(QLabel("Marque os arquivos a restaurar. Saves e memória não serão alterados."))
+        files = QListWidget()
+        layout.addWidget(files)
+        restore = QPushButton("Restaurar arquivos marcados")
+        layout.addWidget(restore, alignment=Qt.AlignLeft)
+
+        def refresh(index):
+            files.clear()
+            for name in backups[index].files:
+                item = QListWidgetItem(name)
+                item.setCheckState(Qt.Checked)
+                files.addItem(item)
+
+        def restore_selected():
+            names = [files.item(i).text() for i in range(files.count()) if files.item(i).checkState() == Qt.Checked]
+            if not names:
+                QMessageBox.warning(dialog, "Backups RPG Maker", "Marque ao menos um arquivo.")
+                return
+            if QMessageBox.question(dialog, "Confirmar restauração",
+                                    f"Feche o jogo antes de continuar. Serão substituídos {len(names)} arquivo(s). "
+                                    "Uma cópia do estado atual será criada.",
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            try:
+                safety = rpgm_backups.restore_backup(workspace, project, backups[snapshots.currentIndex()].path, names)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                QMessageBox.critical(dialog, "Falha na restauração", str(exc))
+                return
+            self.rpgm_review_page.load(None, force=True)
+            self.refresh_export_context()
+            QMessageBox.information(dialog, "Backup restaurado",
+                                    f"{len(names)} arquivo(s) restaurado(s). Cópia do estado anterior:\n{safety}")
+            dialog.accept()
+
+        snapshots.currentIndexChanged.connect(refresh)
+        restore.clicked.connect(restore_selected)
+        refresh(0)
+        dialog.exec()
+        dialog.deleteLater()
 
     def run_renpy_lint(self, *, diagnostics: QDialog | None = None, project: Path | None = None) -> None:
         project = project or self.renpy_project()
@@ -2027,6 +2204,66 @@ class MainWindow(QMainWindow):
         self.review_page = ReviewPage(self)
         return self.review_page
 
+    def _build_rpgm_review_page(self) -> QWidget:
+        self.rpgm_review_page = ReviewPage(self, rpgm=True)
+        return self.rpgm_review_page
+
+    def rpgm_review_workspace(self) -> Path:
+        return engine_workspace_dir("rpgm", preview_workspace_root())
+
+    def link_rpgm_original(self) -> None:
+        page = self.rpgm_review_page
+        if self.review_operations_busy() or page.thread is not None:
+            QMessageBox.warning(self, "Vincular original", "Aguarde a operação atual terminar.")
+            return
+        project = self.current_rpgm_project()
+        if project is None or not page.confirm_leave():
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Selecione uma cópia sem tradução da mesma versão", str(project.parent))
+        if not folder:
+            return
+        if QMessageBox.question(self, "Vincular original",
+                                "Confirme que a pasta é de uma cópia ou backup sem tradução da mesma versão. "
+                                "Arquivos compatíveis passam a usar essa referência. O jogo e a memória não serão alterados.",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                result = rpgm_editor.link_original(project, self.rpgm_review_workspace(), Path(folder))
+            finally:
+                QApplication.restoreOverrideCursor()
+        except (OSError, ValueError, RecursionError) as exc:
+            QMessageBox.warning(self, "Vincular original", str(exc))
+            return
+        message = f"{result.texts} texto(s) vinculado(s) em {len(result.files)} arquivo(s)."
+        if result.skipped:
+            skipped = ", ".join(result.skipped[:10])
+            more = f" e mais {len(result.skipped) - 10}" if len(result.skipped) > 10 else ""
+            message += f"\n\nSem correspondência segura: {skipped}{more}."
+        if result.files:
+            self.load_rpgm_review_page()
+            QMessageBox.information(self, "Original vinculado", message)
+        else:
+            QMessageBox.warning(self, "Vincular original", message)
+
+    def show_import_after_rpgm_review(self) -> None:
+        self.show_page(PAGE_IMPORT)
+
+    def open_rpgm_txt_review(self) -> None:
+        self.open_rpgm_review_mode(True)
+
+    def open_rpgm_game_review(self) -> None:
+        self.open_rpgm_review_mode(False)
+
+    def open_rpgm_review_mode(self, txt: bool) -> None:
+        if self.show_page(PAGE_RPGM_REVIEW, load_review=False):
+            page = self.rpgm_review_page
+            previous = page.mode.blockSignals(True)
+            page.mode.setCurrentIndex(int(txt))
+            page.mode.blockSignals(previous)
+            self.load_rpgm_review_page(txt)
+
     def review_workspace(self) -> Path:
         return engine_workspace_dir("renpy", preview_workspace_root())
 
@@ -2044,12 +2281,16 @@ class MainWindow(QMainWindow):
         memory_engine = "RPG Maker" if engine == "rpgm" else "Ren'Py"
         self.reuse_check.setText(f"Reaproveitar traduções anteriores ({memory_engine})")
         self.rpgm_overlay_check.setVisible(engine == "rpgm")
+        self.rpgm_backup_button.setVisible(engine == "rpgm")
         self.rpgm_export_hint.setVisible(engine == "rpgm")
         recovery = engine in ("renpy", "rpgm")
         for widget in (self.restore_translation_button, self.export_pending_button, self.import_pending_button):
             widget.setVisible(recovery)
         self.rpgm_memory_button.setVisible(engine == "rpgm")
-        if not renpy and self.stack.currentIndex() == PAGE_REVIEW:
+        self.nav_buttons[PAGE_RPGM_REVIEW].setVisible(engine == "rpgm")
+        self.rpgm_review_button.setVisible(engine == "rpgm")
+        if ((not renpy and self.stack.currentIndex() == PAGE_REVIEW)
+                or (engine != "rpgm" and self.stack.currentIndex() == PAGE_RPGM_REVIEW)):
             self.show_page(PAGE_PROJECT)
         providers = ENGINE_PROVIDERS[engine]
         key = "translation/provider" if renpy else f"translation/provider/{engine}"
@@ -2070,7 +2311,17 @@ class MainWindow(QMainWindow):
     def refresh_export_context(self) -> None:
         current = self._has_current_export()
         raw = self.project_input.text().strip()
-        plugin_project = str(Path(raw).resolve()) if raw and self.engine_combo.currentData() == "rpgm" else None
+        is_rpgm = self.engine_combo.currentData() == "rpgm"
+        version = detectar_versao_rpgm(raw) if raw and is_rpgm else None
+        unsupported = rpgm_unsupported_message(version)
+        self.rpgm_version_status.setText(unsupported or (f"RPG Maker {version} detectado." if version else ""))
+        self.rpgm_version_status.setVisible(bool(version))
+        self.nav_buttons[PAGE_RPGM_REVIEW].setVisible(is_rpgm and not unsupported)
+        self.rpgm_backup_button.setVisible(is_rpgm and not unsupported)
+        self.export_button.setEnabled(not (unsupported or self.export_thread is not None or self.import_thread is not None))
+        if unsupported:
+            current = False
+        plugin_project = str(Path(raw).resolve()) if raw and is_rpgm and not unsupported else None
         self.refresh_export_memory_preference(plugin_project)
         if plugin_project != self.plugin_labels_project:
             self.plugin_labels_project = plugin_project
@@ -2088,12 +2339,19 @@ class MainWindow(QMainWindow):
         summary = f"Projeto exportado: {self.export_project}" if current else "Exporte os textos do projeto selecionado para continuar."
         self.translation_summary.setText(summary + (f"\nTXT: {self.generated_path}" if current else ""))
         self.import_summary.setText(summary)
-        self.project_summary.setText(f"Engine: {self.engine_combo.currentText()}\nProjeto: {self.project_input.text() or '(não selecionado)'}")
+        version_label = f" {version}" if version else ""
+        self.project_summary.setText(f"Engine: {self.engine_combo.currentText()}{version_label}\n"
+                                     f"Projeto: {raw or '(não selecionado)'}" + (f"\n{unsupported}" if unsupported else ""))
+        for button, filename in ((self.rpgm_export_report_button, RPGM_EXPORT_REPORT),
+                                 (self.rpgm_import_report_button, RPGM_IMPORT_REPORT)):
+            button.setVisible(bool(plugin_project))
+            button.setEnabled(bool(plugin_project and (self.rpgm_review_workspace() / filename).is_file()))
         for widget in (self.open_export_button, self.open_export_folder_button, self.split_button, self.join_button):
             widget.setEnabled(current)
         if self.import_thread is None:
             self.import_button.setEnabled(current)
         last_import = current and self.last_import_scope == self._translation_scope()
+        self.rpgm_review_game_button.setVisible(last_import and self.export_engine == "rpgm")
         self.open_imported_game_button.setEnabled(last_import)
         self.open_import_log_button.setEnabled(bool(last_import and self.import_log_path and Path(self.import_log_path).is_file()))
         self.update_translation_recovery()
@@ -2237,9 +2495,47 @@ class MainWindow(QMainWindow):
                                Path(translated).resolve() if txt else None), force=True)
 
     def change_review_project(self) -> bool:
-        if self.stack.currentIndex() != PAGE_REVIEW:
+        if self.stack.currentIndex() not in (PAGE_REVIEW, PAGE_RPGM_REVIEW):
             return True
         return self.show_page(PAGE_PROJECT)
+
+    def load_rpgm_review_page(self, txt=False) -> None:
+        project = self.project_input.text().strip()
+        if not project or self.engine_combo.currentData() != "rpgm" or not Path(project).is_dir():
+            self.rpgm_review_page.load(None, force=True)
+            return
+        if unsupported := rpgm_unsupported_message(detectar_versao_rpgm(project)):
+            self.rpgm_review_page.load(None, force=True)
+            self.rpgm_review_page.status.setText(unsupported)
+            return
+        if not txt:
+            self.rpgm_review_page.load((Path(project).resolve(), "RPG Maker", self.rpgm_review_workspace(), None), force=True)
+            return
+        translated = self.translated_input.text().strip()
+        if (not self._has_current_export() or self.export_engine != "rpgm" or not translated
+                or not Path(translated).is_file() or not (self.rpgm_review_workspace() / RPGM_SAFE_EXPORT).is_file()):
+            self.rpgm_review_page.load(None, force=True)
+            return
+        self.rpgm_review_page.load((Path(self.export_project).resolve(), "RPG Maker", self.rpgm_review_workspace(),
+                                   Path(translated).resolve()), force=True)
+
+    def confirm_rpgm_review(self, project: str, translated: str) -> bool:
+        if not (self.rpgm_review_workspace() / RPGM_SAFE_EXPORT).is_file():
+            return True
+        try:
+            doc = rpgm_editor.load_txt(Path(project), "RPG Maker", self.rpgm_review_workspace(), Path(translated))
+            issues = doc.warnings()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+            QMessageBox.warning(self, "Revisão RPG Maker", str(exc))
+            return False
+        if not issues:
+            return True
+        choice = choose_issue(self, doc, issues, set())
+        if choice is True:
+            return not any(issue.blocking for issue in issues)
+        if choice is not None and self.show_page(PAGE_RPGM_REVIEW, load_review=False):
+            self.rpgm_review_page.show_document(doc, issues, focus=choice, warnings_only=True)
+        return False
 
     def confirm_renpy_review(self, project: str, translated: str, file_warnings=()) -> bool:
         try:
@@ -2304,6 +2600,9 @@ class MainWindow(QMainWindow):
         if not translated or not Path(translated).is_file():
             QMessageBox.warning(self, "TXT traduzido", "Selecione um arquivo TXT válido.")
             return
+        rpgm_review = self.export_engine == "rpgm" and (self.rpgm_review_workspace() / RPGM_SAFE_EXPORT).is_file()
+        if rpgm_review and not self.confirm_rpgm_review(project, translated):
+            return
         try:
             result = pre_validar_importacao(self.export_engine, project, preview_workspace_root(), translated, renpy_language=self.export_language)
         except Exception as exc:
@@ -2345,12 +2644,17 @@ class MainWindow(QMainWindow):
         self.import_button.setEnabled(True)
         self.export_button.setEnabled(True)
         self.import_status.setText("\n".join([result.message, *result.warnings]))
+        if self.export_engine == "rpgm" and result.report:
+            self.import_status.setText(self.import_status.text() + (
+                f"\nConferidos: {result.report['applied']}; alterados: {result.report['changed']}; "
+                f"da memória: {result.report['reused']}."))
         if result.success:
             if self.review_import_key is not None:
                 self.review_acknowledged.pop(self.review_import_key, None)
                 self.review_txt_versions.pop(self.review_import_key, None)
                 self.review_import_key = None
             self.review_page.load(None)
+            self.rpgm_review_page.load(None)
             self.import_log_path = result.log_file
             self.last_import_scope = self._translation_scope()
             if self.force_language_check.isChecked() and self.export_engine == "renpy":
@@ -2370,7 +2674,7 @@ class MainWindow(QMainWindow):
             self.refresh_export_context()
             self.refresh_memory_data()
             details = self.import_status.text()
-            if result.report and "files" in result.report:
+            if self.export_engine == "renpy" and result.report and "files" in result.report:
                 lines = []
                 for entry in result.report["files"]:
                     reused = entry.get("reused")
@@ -2380,6 +2684,7 @@ class MainWindow(QMainWindow):
                 details += "\n\nRelatório completo: " + str(engine_workspace_dir("renpy", preview_workspace_root()) / "renpy_import_report.json")
             QMessageBox.information(self, "Importação concluída", details)
         else:
+            self.refresh_export_context()
             QMessageBox.critical(self, "Falha na importação", result.message)
 
     def pick_project(self) -> None:
@@ -2793,6 +3098,10 @@ class MainWindow(QMainWindow):
             self.show_page(1)
             return
         engine = str(self.engine_combo.currentData())
+        if engine == "rpgm" and (unsupported := rpgm_unsupported_message(detectar_versao_rpgm(project))):
+            self.automatic_flow = False
+            QMessageBox.warning(self, "RPG Maker", unsupported)
+            return
         reuse = self.reuse_check.isChecked()
         if engine == "rpgm" and reuse and rpgm_memory.has_memory(Path(project)):
             choice = self.confirm_rpgm_memory()
@@ -2950,11 +3259,11 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Exportação em andamento", "Aguarde a exportação terminar antes de fechar.")
             event.ignore()
             return
-        if self.review_page.thread is not None:
+        if self.review_page.thread is not None or self.rpgm_review_page.thread is not None:
             QMessageBox.information(self, "Revisão", "Aguarde a leitura dos arquivos de revisão terminar.")
             event.ignore()
             return
-        if not self.review_page.confirm_leave():
+        if not self.review_page.confirm_leave() or not self.rpgm_review_page.confirm_leave():
             event.ignore()
             return
         super().closeEvent(event)
@@ -3031,7 +3340,8 @@ class MainWindow(QMainWindow):
 
     def show_page(self, index: int, *, load_review: bool = True) -> bool:
         current = self.stack.currentIndex()
-        if current == PAGE_REVIEW and index != PAGE_REVIEW and not self.review_page.confirm_leave():
+        review = {PAGE_REVIEW: self.review_page, PAGE_RPGM_REVIEW: self.rpgm_review_page}.get(current)
+        if review is not None and index != current and not review.confirm_leave():
             for item, button in enumerate(self.nav_buttons):
                 button.setChecked(item == current)
             return False
@@ -3046,6 +3356,8 @@ class MainWindow(QMainWindow):
             self.refresh_memory_table()
         if index == PAGE_REVIEW and load_review and current != PAGE_REVIEW:
             self.load_review_page()
+        if index == PAGE_RPGM_REVIEW and load_review and current != PAGE_RPGM_REVIEW:
+            self.load_rpgm_review_page(bool(self.rpgm_review_page.mode.currentIndex()))
         return True
 
     def apply_theme(self, theme: str) -> None:

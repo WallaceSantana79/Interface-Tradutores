@@ -15,6 +15,7 @@ from translator_core.renpy_editor import (
     ReviewDocument, load_game, load_txt, review_helper_state, row_issues, save_review,
     set_review_helper, validate_edit,
 )
+from translator_core import rpgm_editor
 
 
 def review_pattern(query: str, regex: bool, case: bool, whole: bool) -> QRegularExpression:
@@ -119,7 +120,7 @@ class ReviewFilter(QSortFilterProxyModel):
                 and (not self.warnings_only or index in model.alerts)
                 and self.pattern.isValid()
                 and (not self.pattern.pattern() or any(self.pattern.match(value).hasMatch()
-                     for value in (row.file, row.source, model.text(index)))))
+                     for value in (row.file, row.source, model.text(index), getattr(row, "location", "")))))
 
 
 class IssueModel(QAbstractTableModel):
@@ -150,30 +151,38 @@ class IssueModel(QAbstractTableModel):
                 location += f":{row.line}"
             elif row.txt_line is not None:
                 location += f" (TXT:{row.txt_line})"
+            if getattr(row, "location", ""):
+                location += f" · {row.location}"
         return f"{kind} · {location}\n{issue.reason}"
 
 
 class ReviewLoader(QObject):
     completed = Signal(object, object)
 
-    def __init__(self, project, language, workspace, txt):
+    def __init__(self, project, language, workspace, txt, *, txt_loader=load_txt, game_loader=None):
         super().__init__()
         self.args = (project, language, workspace, txt)
+        self.txt_loader = txt_loader
+        self.game_loader = game_loader
 
     @Slot()
     def run(self):
         project, language, workspace, txt = self.args
         try:
-            doc = load_txt(project, language, workspace, txt) if txt else load_game(project, language)
+            if txt:
+                doc = self.txt_loader(project, language, workspace, txt)
+            else:
+                doc = self.game_loader(project, language, workspace) if self.game_loader else load_game(project, language)
             self.completed.emit(doc, doc.warnings())
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
             self.completed.emit(None, str(exc))
 
 
 class ReviewPage(QWidget):
-    def __init__(self, window):
+    def __init__(self, window, *, rpgm=False):
         super().__init__(window)
         self.window = window
+        self.rpgm = rpgm
         self.thread = None
         self.request = None
         self.session_issues = []
@@ -190,7 +199,7 @@ class ReviewPage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 16, 24, 18)
         top = QHBoxLayout()
-        title = QLabel("Revisão Ren'Py")
+        title = QLabel("Revisão RPG Maker" if rpgm else "Revisão Ren'Py")
         title.setObjectName("pageTitle")
         top.addWidget(title)
         top.addStretch()
@@ -200,11 +209,20 @@ class ReviewPage(QWidget):
         top.addWidget(self.mode)
         self.button(top, "Recarregar lista", self.reload)
         layout.addLayout(top)
+        if rpgm:
+            self.original_button = QPushButton("Vincular original…")
+            self.original_button.setToolTip("Ler as falas de uma cópia limpa ou backup da mesma versão, sem alterar o jogo.")
+            self.original_button.clicked.connect(window.link_rpgm_original)
+            layout.addWidget(self.original_button, alignment=Qt.AlignLeft)
         self.status = QLabel()
         self.status.setObjectName("muted")
         self.status.setTextFormat(Qt.PlainText)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        if rpgm:
+            hint = QLabel("Revise o TXT ou os textos do jogo. Preserve os marcadores [PLACEHOLDER_N] e feche o jogo antes de salvar nele.")
+            hint.setWordWrap(True)
+            layout.addWidget(hint)
 
         searchbar = QHBoxLayout()
         self.search = QLineEdit()
@@ -312,8 +330,9 @@ class ReviewPage(QWidget):
         self.issue_list.setWordWrap(True)
         self.issue_list.clicked.connect(lambda index: self.focus_issue(self.issues[index.row()], False))
         side.addWidget(self.issue_list)
-        self.button(side, "Marcar como visto", self.mark_one)
-        self.button(side, "Marcar todos como vistos", self.mark_all)
+        if not rpgm:
+            self.button(side, "Marcar como visto", self.mark_one)
+            self.button(side, "Marcar todos como vistos", self.mark_all)
         horizontal.addWidget(panel)
         horizontal.setStretchFactor(0, 4)
         horizontal.setStretchFactor(1, 2)
@@ -328,6 +347,8 @@ class ReviewPage(QWidget):
             "Reaproveita a correção para o mesmo personagem neste jogo. "
             "Deixe desmarcado se a tradução depende de quem está ouvindo ou desta cena."
         )
+        if rpgm:
+            self.memory.setToolTip("Só atualiza correções com original reconhecido. Deixe desmarcado para corrigir apenas esta instalação.")
         footer.addWidget(self.memory)
         self.helper = self.button(footer, "Ativar modo de revisão", self.toggle_helper)
         footer.addStretch()
@@ -356,11 +377,17 @@ class ReviewPage(QWidget):
             self.mode.setCurrentIndex(int(not mode))
             self.mode.blockSignals(was_blocked)
             return
-        self.window.load_review_page(bool(mode))
+        if self.rpgm:
+            self.window.load_rpgm_review_page(bool(mode))
+        else:
+            self.window.load_review_page(bool(mode))
 
     def reload(self):
         if self.confirm_leave():
-            self.window.load_review_page(bool(self.mode.currentIndex()))
+            if self.rpgm:
+                self.window.load_rpgm_review_page(bool(self.mode.currentIndex()))
+            else:
+                self.window.load_review_page(bool(self.mode.currentIndex()))
 
     def load(self, args, *, force=False):
         if args == self.request and not force:
@@ -377,14 +404,17 @@ class ReviewPage(QWidget):
         self.mode.setCurrentIndex(int(txt))
         self.mode.blockSignals(previous)
         self.set_mode_controls(txt)
-        self.status.setText("Carregando falas…" if args else "Selecione um projeto Ren'Py ou um TXT da exportação ativa.")
+        empty = ("Selecione um TXT RPG Maker em Importar ou um projeto no modo No jogo." if self.rpgm
+                 else "Selecione um projeto Ren'Py ou um TXT da exportação ativa.")
+        self.status.setText("Carregando falas…" if args else empty)
         if args and self.thread is None:
             self.start_load()
 
     def start_load(self):
         self.running_request = self.request
         self.thread = QThread(self)
-        self.worker = ReviewLoader(*self.request)
+        self.worker = ReviewLoader(*self.request, txt_loader=self.txt_loader(),
+                                   game_loader=rpgm_editor.load_game if self.rpgm else None)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.completed.connect(self.loaded)
@@ -410,17 +440,25 @@ class ReviewPage(QWidget):
         self.show_document(doc, issues)
 
     def set_mode_controls(self, txt):
+        if self.rpgm:
+            self.original_button.setVisible(not txt)
         self.memory.setVisible(not txt)
-        self.helper.setVisible(not txt)
+        self.helper.setVisible(not txt and not self.rpgm)
         self.return_button.setVisible(txt)
         self.save_button.setText("Salvar no TXT" if txt else "Salvar no jogo")
+
+    def txt_loader(self):
+        return rpgm_editor.load_txt if self.rpgm else load_txt
+
+    def workspace(self):
+        return self.window.rpgm_review_workspace() if self.rpgm else self.window.review_workspace()
 
     def show_document(self, doc, issues=None, *, focus=None, warnings_only=False, extra=()):
         old = self.model.doc
         if old is None or (old.project, old.language, old.txt) != (doc.project, doc.language, doc.txt):
             self.memory.setChecked(False)
             self.search.clear()
-        self.request = (doc.project, doc.language, self.window.review_workspace(), doc.txt)
+        self.request = (doc.project, doc.language, self.workspace(), doc.txt)
         previous = self.mode.blockSignals(True)
         self.mode.setCurrentIndex(int(doc.txt is not None))
         self.mode.blockSignals(previous)
@@ -468,12 +506,13 @@ class ReviewPage(QWidget):
             original = self.proxy.mapToSource(current)
             self.selected_row = original.row() if original.isValid() else None
             row = self.model.doc.rows[self.selected_row] if self.selected_row is not None else None
-            self.original.setPlainText(row.source if row else "")
+            self.original.setPlainText(row.source or ("Original indisponível." if self.rpgm else "") if row else "")
             self.translation.setPlainText(self.model.text(self.selected_row) if row else "")
             self.translation.setReadOnly(not row or row.target is None)
             self.location.setText(
                 f"{row.file}:{row.line or '—'}" + (f" · TXT:{row.txt_line}" if row.txt_line else "")
                 + (f" · Personagem: {row.speaker}" if row.speaker else "")
+                + (f" · {row.location}" if getattr(row, "location", "") else "")
                 + (" · somente leitura" if row.target is None else "") if row else "Selecione uma fala."
             )
             self.refresh_context()
@@ -491,7 +530,8 @@ class ReviewPage(QWidget):
                 field.clear()
             else:
                 translation = self.model.text(index)
-                field.setPlainText(f"{row.source}\n{translation}" if translation and translation != row.source else row.source)
+                field.setPlainText(f"{row.source}\n{translation}" if row.source and translation and translation != row.source
+                                   else translation or row.source)
 
     def stage_editor(self):
         if not self.loading_editor and self.selected_row is not None and not self.translation.isReadOnly():
@@ -503,12 +543,13 @@ class ReviewPage(QWidget):
         doc = self.model.doc
         if doc is None:
             return
-        self.seen = self.window.review_seen_for(doc) if doc.txt else set()
+        self.seen = self.window.review_seen_for(doc) if doc.txt and not self.rpgm else set()
         previous = self.issue_list.currentIndex().row()
         drafts = self.model.drafts
         self.issues = [*self.session_issues, *(issue for issue in self.saved_issues if issue.row not in drafts)]
         for index, text in drafts.items():
-            self.issues.extend(row_issues(doc.rows[index], index, text))
+            validator = rpgm_editor.row_issues if self.rpgm else row_issues
+            self.issues.extend(validator(doc.rows[index], index, text))
         self.model.alerts = {issue.row for issue in self.issues if issue.row is not None}
         self.issue_model.refresh(self.issues, doc, self.seen)
         if 0 <= previous < len(self.issues):
@@ -564,7 +605,11 @@ class ReviewPage(QWidget):
     def go_line(self):
         if self.model.doc is None:
             return
-        text, ok = QInputDialog.getText(self, "Ir à linha", "Número, caminho/arquivo.rpy:linha ou txt:linha")
+        if self.rpgm and not self.model.doc.txt:
+            self.search.setFocus()
+            return
+        hint = "Número da linha do TXT (ou txt:linha)" if self.rpgm else "Número, caminho/arquivo.rpy:linha ou txt:linha"
+        text, ok = QInputDialog.getText(self, "Ir à linha", hint)
         if not ok:
             return
         name, sep, value = text.strip().rpartition(":")
@@ -576,7 +621,7 @@ class ReviewPage(QWidget):
             QMessageBox.warning(self, "Ir à linha", "Informe uma linha física válida.")
             return
         current_file = (self.model.doc.rows[self.selected_row].file if self.selected_row is not None else self.files.currentData())
-        path = name.replace("\\", "/").casefold() if sep else (current_file or "").casefold()
+        path = "txt" if self.rpgm else name.replace("\\", "/").casefold() if sep else (current_file or "").casefold()
         found = [i for i, row in enumerate(self.model.doc.rows) if
                  (row.txt_line == number if path == "txt" else row.line == number and row.file.casefold() == path)]
         if len(found) != 1:
@@ -607,7 +652,8 @@ class ReviewPage(QWidget):
             try:
                 after = substitute(self.proxy.pattern, before, self.replacement.text(), self.regex.isChecked())
                 if after != before:
-                    validate_edit(row, after)
+                    validator = rpgm_editor.validate_edit if self.rpgm else validate_edit
+                    validator(row, after)
                     changes[index] = after
                     if len(previews) < 12:
                         previews.append(f"{row.file}:{row.line or row.txt_line or '—'}\n{before}\n→ {after}")
@@ -639,13 +685,23 @@ class ReviewPage(QWidget):
         doc = self.model.doc
         index = self.selected_row
         try:
-            unique = self.window.review_workspace()
+            unique = self.workspace()
             drafts = self.model.drafts.copy()
-            notices = save_review(doc, drafts, unique, self.memory.isChecked() and not doc.txt)
-            self.model.drafts.clear()
-            refreshed = load_txt(doc.project, doc.language, unique, doc.txt) if doc.txt else load_game(doc.project, doc.language)
-            if doc.txt:
-                self.window.note_review_txt_save(doc, refreshed, drafts.keys())
+            if self.rpgm and doc.txt:
+                path = rpgm_editor.save_review(doc, drafts, unique)
+                self.window.translated_input.setText(str(path))
+                refreshed = self.txt_loader()(doc.project, doc.language, unique, path)
+                notices = []
+            elif self.rpgm:
+                notices = rpgm_editor.save_game_review(doc, drafts, unique, update_memory=self.memory.isChecked())
+                self.model.drafts.clear()
+                refreshed = rpgm_editor.load_game(doc.project, doc.language, unique)
+            else:
+                notices = save_review(doc, drafts, unique, self.memory.isChecked() and not doc.txt)
+                self.model.drafts.clear()
+                refreshed = load_txt(doc.project, doc.language, unique, doc.txt) if doc.txt else load_game(doc.project, doc.language)
+                if doc.txt:
+                    self.window.note_review_txt_save(doc, refreshed, drafts.keys())
         except (OSError, ValueError, KeyError, TypeError) as exc:
             QMessageBox.warning(self, "Revisão", str(exc))
             return False
@@ -656,6 +712,9 @@ class ReviewPage(QWidget):
             self.window.refresh_memory_data()
         self.status.setText("Salvo no TXT. Nenhum .rpy alterado." if doc.txt else
                             "Salvo no jogo. Se a linha não atualizar, use Shift+R ou reabra o jogo.")
+        if self.rpgm:
+            self.status.setText(f"Salvo no TXT: {refreshed.txt}. Nenhum arquivo do jogo alterado." if doc.txt else
+                                "Salvo no jogo com backup. Reabra o jogo para ver as alterações.")
         if notices:
             self.status.setToolTip("\n".join(notices))
             self.status.setText(self.status.text() + " " + " ".join(notices[1:]))
@@ -679,7 +738,10 @@ class ReviewPage(QWidget):
         return False
 
     def return_to_import(self):
-        self.window.return_from_review()
+        if self.rpgm:
+            self.window.show_import_after_rpgm_review()
+        else:
+            self.window.return_from_review()
 
     def refresh_helper(self):
         state = "external"

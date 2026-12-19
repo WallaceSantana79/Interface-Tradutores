@@ -21,10 +21,20 @@ PLACEHOLDERS_FILENAME = "rpgm_placeholders.txt"
 MAP_FILENAME = "rpgm_mapa_arquivos.json"
 IMPORT_LOG_FILENAME = "rpgm_import_log.txt"
 SAFE_EXPORT_FILENAME = "rpgm_safe_export.json"
+EXPORT_REPORT_FILENAME = "rpgm_export_report.json"
+IMPORT_REPORT_FILENAME = "rpgm_import_report.json"
 PLUGIN_LABELS_BLOCK = "js/plugins.js"
 RPGM_DIALOGUE_WRAP_LIMIT = 78
 _PLACEHOLDER_ROW_PREFIX = "JSON:"
 _PLACEHOLDER_TOKEN_RE = re.compile(r"\[PLACEHOLDER_\d+\]")
+_LEGACY_DATA = {".rxdata": "XP", ".rvdata": "VX", ".rvdata2": "VX Ace"}
+_LEGACY_PROJECTS = {".rxproj": "XP", ".rvproj": "VX", ".rvproj2": "VX Ace"}
+_LEGACY_PACKAGES = {".rgssad": "XP", ".rgss2a": "VX", ".rgss3a": "VX Ace"}
+_LEGACY_VERSIONS = frozenset(_LEGACY_DATA.values())
+_SAFE_DATA_FILES = frozenset({
+    "Actors.json", "Armors.json", "Classes.json", "Enemies.json", "Items.json", "Skills.json",
+    "States.json", "Weapons.json", "System.json", "CommonEvents.json", "Troops.json",
+})
 
 OVERLAY_PLUGIN_NAME = "InterfaceTradutoresOverlay"
 OVERLAY_PLUGIN_FILENAME = f"{OVERLAY_PLUGIN_NAME}.js"
@@ -207,6 +217,7 @@ class _TextTarget:
     placeholders: list[str]
     apply: Callable[[str], None]
     context: tuple = ()
+    choice: tuple = ()
 
 
 def expected_workspace_files() -> list[str]:
@@ -306,7 +317,44 @@ def detectar_versao_rpgm(project_dir: str | Path) -> str | None:
             except (OSError, UnicodeError):
                 continue
             return f"{runtime} {version[1]}" if version else runtime
+    root = project.parent if project.name.lower() == "data" else project
+    for directory, extensions, only_standard in ((root, _LEGACY_PROJECTS, False),
+                                                 (root / "Data", _LEGACY_DATA, True),
+                                                 (project, _LEGACY_DATA, True),
+                                                 (root, _LEGACY_PACKAGES, False)):
+        try:
+            versions = {extensions[path.suffix.lower()] for path in directory.iterdir()
+                        if path.suffix.lower() in extensions and path.is_file()
+                        and (not only_standard or path.stem.lower() in ("system", "scripts", "mapinfos"))}
+        except OSError:
+            continue
+        if len(versions) == 1:
+            return versions.pop()
+        if len(versions) > 1:
+            return None
     return None
+
+
+def rpgm_unsupported_message(version: str | None) -> str:
+    if version in _LEGACY_VERSIONS:
+        return f"RPG Maker {version} detectado. A tradução desta versão ainda não é suportada; use um jogo MV ou MZ."
+    return ""
+
+
+def _write_report(workspace: Path, filename: str, report: dict, warnings: list[str]) -> Path | None:
+    path = workspace / filename
+    try:
+        _write_rpgm_file(path, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    except OSError as exc:
+        warnings.append(f"Não foi possível gravar o relatório RPG Maker: {exc}")
+        return None
+    return path
+
+
+def _export_report(project: Path, report_files: dict[str, dict], plugins: dict) -> dict:
+    files = list(report_files.values())
+    return {"project": str(project.resolve()), "files": files, "plugins": plugins,
+            **{key: sum(item[key] for item in files) for key in ("total", "new", "reused")}}
 
 
 def _overlay_plugin_source() -> str:
@@ -985,6 +1033,7 @@ def _add_value_target(
     *,
     wrap_dialogue: bool = False,
     context: tuple | None = None,
+    choice: tuple = (),
 ) -> None:
     if isinstance(container, dict):
         value = container.get(key)
@@ -1011,26 +1060,35 @@ def _add_value_target(
             placeholders=placeholders,
             apply=apply_value,
             context=path if context is None else context,
+            choice=choice,
         )
     )
     covered_paths.add(path)
 
 
 def _collect_rpgm_commands(targets, covered_paths, commands, path) -> None:
+    choices = {}
     for index, cmd in enumerate(commands):
         if not isinstance(cmd, dict):
             continue
         code, params = cmd.get("code"), cmd.get("parameters")
+        indent = cmd.get("indent")
+        if code == 404:
+            choices.pop(indent, None)
         if not isinstance(params, list) or not params:
             continue
         location = (*path, index, "parameters")
         if code in (401, 405):
             _add_value_target(targets, covered_paths, params, 0, (*location, 0), wrap_dialogue=True, context=path)
         elif code == 102 and isinstance(params[0], list):
+            if isinstance(indent, int):
+                choices[indent] = index
             for choice in range(len(params[0])):
-                _add_value_target(targets, covered_paths, params[0], choice, (*location, 0, choice), context=path)
+                _add_value_target(targets, covered_paths, params[0], choice, (*location, 0, choice), context=path,
+                                  choice=(*path, index, choice))
         elif code == 402:
-            _add_value_target(targets, covered_paths, params, 1, (*location, 1), context=path)
+            choice = (*path, choices[indent], params[0]) if isinstance(indent, int) and indent in choices and isinstance(params[0], int) else ()
+            _add_value_target(targets, covered_paths, params, 1, (*location, 1), context=path, choice=choice)
 
 
 def _safe_text_targets(data: Any, filename: str) -> list[_TextTarget]:
@@ -1073,9 +1131,41 @@ def _safe_text_targets(data: Any, filename: str) -> list[_TextTarget]:
 
 
 def validate_safe_translation(source: str, translated: str) -> None:
-    if (_PLACEHOLDER_TOKEN_RE.findall(translated) != _PLACEHOLDER_TOKEN_RE.findall(source)
-            or proteger_placeholders(translated)[1]):
-        raise ValueError("códigos fora de ordem ou adicionados à tradução")
+    if not translated.strip() or any(ord(c) < 32 or c in "\x7f\x85\u2028\u2029" for c in translated):
+        raise ValueError("informe um texto em uma única linha")
+    if "=== " in translated:
+        raise ValueError("o texto contém um cabeçalho de exportação")
+    expected = _PLACEHOLDER_TOKEN_RE.findall(source)
+    actual = _PLACEHOLDER_TOKEN_RE.findall(translated)
+    extra = proteger_placeholders(translated)[1]
+    if actual == expected and not extra:
+        return
+    expected_counts, actual_counts = Counter(expected), Counter(actual)
+    missing = list((expected_counts - actual_counts).elements())
+    extra.extend((actual_counts - expected_counts).elements())
+    problems = []
+    if missing:
+        problems.append("códigos ausentes: " + ", ".join(missing))
+    if extra:
+        problems.append("códigos adicionais: " + ", ".join(extra))
+    if not problems and actual != expected:
+        problems.append("códigos fora da ordem original: " + ", ".join(expected))
+    if problems:
+        raise ValueError("; ".join(problems))
+
+
+def _safe_source_path(project: Path, data_dir: Path, name: str) -> Path:
+    if name == PLUGIN_LABELS_BLOCK:
+        path = _plugin_config_path(project, data_dir)
+        if path is not None:
+            return path
+        raise ValueError("A configuração dos plugins não foi encontrada. Exporte novamente.")
+    if not isinstance(name, str) or name != Path(name).name:
+        raise ValueError("O plano contém um caminho inválido. Exporte novamente.")
+    path = data_dir / name
+    if not path.resolve().is_relative_to(data_dir.resolve()) or not path.resolve().is_relative_to(project.resolve()):
+        raise ValueError("O plano contém um caminho fora do projeto. Exporte novamente.")
+    return path
 
 
 def _plugin_config_path(project: Path, data_dir: Path) -> Path | None:
@@ -1538,7 +1628,7 @@ def reintegrar_json(
     validate_only: bool = False,
     safe_only: bool = False,
     memory_rows: list | None = None,
-) -> None:
+) -> int:
     name = display_name or caminho.name
     with caminho.open("r", encoding="utf-8") as f:
         try:
@@ -1547,12 +1637,13 @@ def reintegrar_json(
             raise ValueError(f"{name} não é um JSON válido.") from exc
 
     targets = _safe_text_targets(data, name) if safe_only else _collect_text_targets(data)
-    _apply_text_targets(name, targets, traducoes, ph_map, validate_only=validate_only, safe_only=safe_only,
-                        memory_rows=memory_rows)
+    changed = _apply_text_targets(name, targets, traducoes, ph_map, validate_only=validate_only, safe_only=safe_only,
+                                  memory_rows=memory_rows)
     if validate_only:
-        return
+        return changed
     _write_rpgm_file(caminho, json.dumps(data, separators=(",", ":"), ensure_ascii=False))
     log.write(f"[OK] {name} processado. ({len(traducoes)} textos conferidos)\n")
+    return changed
 
 
 def _write_rpgm_file(path: Path, content: str) -> None:
@@ -1569,37 +1660,42 @@ def _write_rpgm_file(path: Path, content: str) -> None:
 
 
 def _apply_text_targets(name, targets, traducoes, ph_map, *, validate_only: bool, safe_only: bool,
-                        memory_rows: list | None = None) -> None:
+                        memory_rows: list | None = None) -> int:
     if len(traducoes) != len(targets) or len(ph_map) > len(targets):
         raise ValueError(f"{name}: {len(traducoes)} traduções para {len(targets)} textos. Exporte novamente ou confira o TXT.")
     if memory_rows is not None and len(memory_rows) != len(targets):
         raise ValueError(f"{name}: plano da memória incompleto. Exporte novamente.")
     # Older exports omitted placeholders at the end when those rows had no tags.
+    changed = 0
     for idx, (target, translated) in enumerate(zip(targets, traducoes, strict=True)):
         if memory_rows is not None and target.protected_text != memory_rows[idx][0]:
             raise ValueError(f"{name}, item {idx + 1}: o texto original não corresponde ao plano. Exporte novamente.")
         tags = ph_map[idx] if idx < len(ph_map) else []
-        if (tags != target.placeholders
-                or Counter(_PLACEHOLDER_TOKEN_RE.findall(translated)) != Counter(_PLACEHOLDER_TOKEN_RE.findall(target.protected_text))):
+        if (tags != target.placeholders or (not safe_only
+                and Counter(_PLACEHOLDER_TOKEN_RE.findall(translated)) != Counter(_PLACEHOLDER_TOKEN_RE.findall(target.protected_text)))):
             raise ValueError(f"{name}, item {idx + 1}: placeholders incompatíveis. Confira o TXT ou exporte novamente.")
         if safe_only:
             try:
                 validate_safe_translation(target.protected_text, translated)
             except ValueError as exc:
                 raise ValueError(f"{name}, item {idx + 1}: {exc}.") from exc
-        if not validate_only and translated != target.protected_text:
-            target.apply(restaurar_placeholders(translated, tags))
+        if translated != target.protected_text:
+            changed += 1
+            if not validate_only:
+                target.apply(restaurar_placeholders(translated, tags))
+    return changed
 
 
 def _reintegrar_plugin_labels(path: Path, translations: list[str], placeholders: list[list[str]], *,
-                              validate_only: bool, memory_rows: list | None = None) -> None:
+                              validate_only: bool, memory_rows: list | None = None) -> int:
     prefix, data, suffix = _read_plugin_config(path.read_bytes())
     targets, _ = _collect_plugin_labels(data)
-    _apply_text_targets(PLUGIN_LABELS_BLOCK, targets, translations, placeholders,
-                        validate_only=validate_only, safe_only=True, memory_rows=memory_rows)
-    if not validate_only and any(target.protected_text != translated for target, translated in zip(targets, translations)):
+    changed = _apply_text_targets(PLUGIN_LABELS_BLOCK, targets, translations, placeholders,
+                                  validate_only=validate_only, safe_only=True, memory_rows=memory_rows)
+    if not validate_only and changed:
         payload = json.dumps(data, ensure_ascii=False, indent=2).replace("\u2028", r"\u2028").replace("\u2029", r"\u2029")
         _write_rpgm_file(path, prefix + payload + suffix)
+    return changed
 
 
 def _find_recursive_name_matches(data_dir: Path, filename: str) -> list[Path]:
@@ -1647,6 +1743,8 @@ def _resolve_rpgm_mapped_file(data_dir: Path, stored_path: str) -> tuple[Path | 
 def exportar_rpgm(project_dir: str | Path, workspace_dir: str | Path, *, safe_only: bool = False,
                  plugin_labels: bool = False, use_translation_memory: bool = False) -> JobResult:
     project = Path(project_dir)
+    if unsupported := rpgm_unsupported_message(detectar_versao_rpgm(project)):
+        return JobResult(False, unsupported)
     workspace = ensure_directory(workspace_dir)
 
     if not project.exists():
@@ -1671,20 +1769,32 @@ def exportar_rpgm(project_dir: str | Path, workspace_dir: str | Path, *, safe_on
     contexts: dict[str, list[str]] = {}
     source_hashes: dict[str, str] = {}
     warnings: list[str] = []
+    report_files: dict[str, dict] = {}
+    plugins_report = {"enabled": plugin_labels, "included": [], "skipped": []}
     plugin_summary = ""
     for caminho in arquivos_json:
         relative_key = caminho.relative_to(data_dir).as_posix()
         if safe_only:
-            if caminho.parent != data_dir or not caminho.resolve().is_relative_to(data_dir.resolve()):
+            entry = report_files.setdefault(relative_key, {"path": relative_key, "total": 0, "new": 0, "reused": 0})
+            if caminho.is_symlink() or not caminho.resolve().is_relative_to(data_dir.resolve()):
+                entry["status"] = "Caminho vinculado ou fora da pasta de dados"
                 continue
-            original = caminho.read_bytes()
+            if caminho.parent != data_dir:
+                entry["status"] = "Subpasta fora da extração segura"
+                continue
+            if caminho.name not in _SAFE_DATA_FILES and not re.fullmatch(r"Map\d+\.json", caminho.name):
+                entry["status"] = "Tipo de arquivo fora da extração segura"
+                continue
             try:
+                original = caminho.read_bytes()
                 data = json.loads(original)
-            except ValueError:
+            except (OSError, ValueError, RecursionError):
+                entry["status"] = "JSON não reconhecido ou inacessível"
                 continue
             targets = _safe_text_targets(data, caminho.name)
             textos = [target.protected_text for target in targets]
             phs_list = [target.placeholders for target in targets]
+            entry["status"] = "Incluído" if textos else "Nenhum texto reconhecido"
             if textos:
                 source_hashes[relative_key] = hashlib.sha256(original).hexdigest()
                 contexts[relative_key] = [
@@ -1696,34 +1806,52 @@ def exportar_rpgm(project_dir: str | Path, workspace_dir: str | Path, *, safe_on
         if textos:
             dict_txt[relative_key] = textos
             dict_placeh[relative_key] = phs_list
-    if safe_only and plugin_labels:
-        plugin_summary = " Nenhum texto de plugin incluído no TXT."
+    if safe_only:
+        for name in ("Animations.json", "Tilesets.json"):
+            if (data_dir / name).is_file():
+                report_files[name] = {"path": name, "total": 0, "new": 0, "reused": 0,
+                                      "status": "Arquivo técnico excluído"}
         config = _plugin_config_path(project, data_dir)
+        plugins_report["status"] = "Configuração não localizada"
         if config is not None:
             try:
                 original = config.read_bytes()
                 _, plugins, _ = _read_plugin_config(original)
                 targets, coverage = _collect_plugin_labels(plugins)
-                if targets:
+                plugins_report.update(status="Opção desmarcada" if not plugin_labels else "Analisado",
+                                      included=list(coverage.supported) if plugin_labels else [],
+                                      skipped=list(coverage.skipped), eligible_not_selected=list(coverage.supported) if not plugin_labels else [])
+                report_files[PLUGIN_LABELS_BLOCK] = {
+                    "path": PLUGIN_LABELS_BLOCK, "total": 0, "new": 0, "reused": 0,
+                    "status": ("Incluído" if targets else "Nenhum rótulo reconhecido") if plugin_labels else "Opção desmarcada",
+                }
+                if plugin_labels and targets:
                     dict_txt[PLUGIN_LABELS_BLOCK] = [target.protected_text for target in targets]
                     dict_placeh[PLUGIN_LABELS_BLOCK] = [target.placeholders for target in targets]
                     source_hashes[PLUGIN_LABELS_BLOCK] = hashlib.sha256(original).hexdigest()
                     contexts[PLUGIN_LABELS_BLOCK] = [""] * len(targets)
                     plugin_summary = f" TXT inclui {len(targets)} rótulo(s) de {len(coverage.supported)} plugin(s)."
-                if coverage.skipped:
+                if plugin_labels and coverage.skipped:
                     warnings.append(f"{len(coverage.skipped)} plugin(s) ativo(s) sem campos reconhecidos ficaram intactos.")
             except (OSError, ValueError, RecursionError):
-                warnings.append("Configuração de plugins não reconhecida. Ela ficará intacta.")
-        else:
+                plugins_report["status"] = "Configuração não reconhecida"
+                if plugin_labels:
+                    warnings.append("Configuração de plugins não reconhecida. Ela ficará intacta.")
+        elif plugin_labels:
             warnings.append("Configuração de plugins não localizada. A exportação inclui apenas dados do jogo.")
-    elif safe_only and _plugin_config_path(project, data_dir) is not None:
-        plugin_summary = " TXT sem textos de plugins: opção desmarcada."
+        if not plugin_labels and config is not None:
+            plugin_summary = " TXT sem textos de plugins: opção desmarcada."
+        elif plugin_labels and not plugin_summary:
+            plugin_summary = " Nenhum texto de plugin incluído no TXT."
     if safe_only and not dict_txt:
-        return JobResult(False, "Nenhum texto compatível encontrado nos arquivos padrão do RPG Maker MV/MZ.")
+        report = _export_report(project, report_files, plugins_report)
+        report_file = _write_report(workspace, EXPORT_REPORT_FILENAME, report, warnings)
+        return JobResult(False, "Nenhum texto compatível encontrado nos arquivos padrão do RPG Maker MV/MZ.",
+                         warnings, [str(report_file)] if report_file else [], report=report)
 
     mapa_arquivos: dict[str, str] = {}
     memory_path = rpgm_memory.memory_path(project, data_dir) if safe_only and use_translation_memory else None
-    memory, blocks, total, reused = {}, {}, 0, 0
+    memory, blocks = {}, {}
     unique_translations: dict[str, str | None] = {}
     if memory_path is not None:
         try:
@@ -1744,6 +1872,8 @@ def exportar_rpgm(project_dir: str | Path, workspace_dir: str | Path, *, safe_on
             chave_arquivo = f"ARQUIVO_{i:03d}"
             mapa_arquivos[chave_arquivo] = arq
             ph_rows = dict_placeh[arq]
+            if safe_only:
+                report_files[arq].update(total=len(textos), new=len(textos))
             if memory_path is not None:
                 rows = []
                 visibles = []
@@ -1757,9 +1887,7 @@ def exportar_rpgm(project_dir: str | Path, workspace_dir: str | Path, *, safe_on
                     rows.append([source, tags, context, translation])
                     if translation is None:
                         visibles.append((source, tags))
-                    else:
-                        reused += 1
-                total += len(rows)
+                report_files[arq].update(new=len(visibles), reused=len(rows) - len(visibles))
                 blocks[chave_arquivo] = rows
                 if not visibles:
                     continue
@@ -1785,10 +1913,10 @@ def exportar_rpgm(project_dir: str | Path, workspace_dir: str | Path, *, safe_on
         plan = {"project": str(project.resolve()), "files": source_hashes}
         if memory_path is not None:
             plan["memory"] = {"key": memory_path.name, "blocks": blocks}
-            report = {"total": total, "reused": reused, "new": total - reused, "files": [
-                {"path": name, "new": sum(row[3] is None for row in blocks[key])}
-                for key, name in mapa_arquivos.items()
-            ]}
+        report = _export_report(project, report_files, plugins_report)
+        report_file = _write_report(workspace, EXPORT_REPORT_FILENAME, report, warnings)
+        if report_file:
+            generated.append(report_file)
         manifest.write_text(json.dumps(plan, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         generated.append(manifest)
     else:
@@ -1820,6 +1948,8 @@ def importar_rpgm(
     install_overlay: bool = False,
 ) -> JobResult:
     project = Path(project_dir)
+    if unsupported := rpgm_unsupported_message(detectar_versao_rpgm(project)):
+        return JobResult(False, unsupported)
     workspace = ensure_directory(workspace_dir)
     translated_path = Path(translated_txt_path)
     placeholders_path = workspace / PLACEHOLDERS_FILENAME
@@ -1864,26 +1994,40 @@ def importar_rpgm(
                 if not memory_path.is_file() and any(row[3] is not None for rows in memory_plan["blocks"].values() for row in rows):
                     raise ValueError("A memória RPG Maker usada na exportação foi removida. Exporte novamente.")
                 t_map, p_map = rpgm_memory.expand_plan(memory_plan, t_map, p_map)
+            if t_map.keys() != mapa_arquivos.keys():
+                raise ValueError("Faltam blocos de arquivos no TXT. Confira a tradução antes de importar.")
             for key in t_map:
                 name = mapa_arquivos[key]
+                path = _safe_source_path(project, data_dir, name)
                 if name == PLUGIN_LABELS_BLOCK:
-                    path = plugin_config = _plugin_config_path(project, data_dir)
-                else:
-                    if not isinstance(name, str) or name != Path(name).name:
-                        raise ValueError("O plano contém um caminho inválido. Exporte novamente.")
-                    path = data_dir / name
-                    if not path.resolve().is_relative_to(data_dir.resolve()):
-                        raise ValueError("O plano contém um caminho inválido. Exporte novamente.")
-                if path is None or hashlib.sha256(path.read_bytes()).hexdigest() != manifest["files"][name]:
+                    plugin_config = path
+                if hashlib.sha256(path.read_bytes()).hexdigest() != manifest["files"][name]:
                     raise ValueError(f"{name} mudou desde a exportação. Exporte novamente.")
         except (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
             return JobResult(False, f"Importação RPGM cancelada antes de gravar: {exc}")
 
     warnings: list[str] = []
     resolved_targets: dict[str, Path] = {}
+    review_originals: dict[str, bytes] = {}
     resolution_warnings_by_key: dict[str, str] = {}
+    report_files: dict[str, dict] = {}
+
+    def finish_report(success: bool, message: str) -> JobResult:
+        entries = list(report_files.values())
+        report = {"project": str(project.resolve()), "success": success, "backup": str(backup_dir) if backup_dir else None,
+                  "warnings": list(warnings), "files": entries,
+                  **{key: sum(entry[key] for entry in entries) for key in ("applied", "changed", "reused")}}
+        path = _write_report(workspace, IMPORT_REPORT_FILENAME, report, warnings)
+        generated = [str(log_path)] + ([str(path)] if path else [])
+        return JobResult(success, message, warnings, generated, str(log_path), report)
+
+    backup_dir: Path | None = None
     for chave_arquivo, arq_original in mapa_arquivos.items():
+        entry = report_files[chave_arquivo] = {"path": arq_original, "status": "Pendente",
+                                              "applied": 0, "changed": 0, "reused": 0, "warnings": []}
         if chave_arquivo not in t_map:
+            entry["status"] = "Não aplicado"
+            entry["warnings"].append("Bloco ausente no TXT.")
             continue
         if arq_original == PLUGIN_LABELS_BLOCK and plugin_config is not None:
             resolved_targets[chave_arquivo] = plugin_config
@@ -1894,9 +2038,13 @@ def importar_rpgm(
         if resolved_path is not None:
             resolved_targets[chave_arquivo] = resolved_path
 
+    validation_key = None
     try:
         with log_path.open("w", encoding="utf-8") as log:
             for key, target in resolved_targets.items():
+                validation_key = key
+                if safe_only:
+                    review_originals[mapa_arquivos[key]] = target.read_bytes()
                 rows = memory_plan["blocks"][key] if memory_plan is not None else None
                 if target == plugin_config:
                     _reintegrar_plugin_labels(target, t_map[key], p_map.get(key, []), validate_only=True, memory_rows=rows)
@@ -1904,9 +2052,12 @@ def importar_rpgm(
                     reintegrar_json(target, t_map[key], p_map.get(key, []), log,
                                     display_name=mapa_arquivos[key], validate_only=True, safe_only=safe_only, memory_rows=rows)
     except (OSError, ValueError) as exc:
-        return JobResult(False, f"Importação RPGM cancelada antes de gravar: {exc}", log_file=str(log_path))
+        if validation_key is not None:
+            report_files[validation_key]["status"] = "Falha na validação"
+            report_files[validation_key]["warnings"].append(str(exc))
+        warnings.append(str(exc))
+        return finish_report(False, f"Importação RPGM cancelada antes de gravar: {exc}")
 
-    backup_dir: Path | None = None
     if criar_backup or plugin_config is not None:
         targets = {path.resolve() for path in resolved_targets.values()}
         if install_overlay:
@@ -1923,6 +2074,7 @@ def importar_rpgm(
     overlay_ok = False
     with log_path.open("w", encoding="utf-8") as log:
         for chave_arquivo, arq_original in mapa_arquivos.items():
+            entry = report_files[chave_arquivo]
             if chave_arquivo not in t_map:
                 continue
 
@@ -1930,24 +2082,30 @@ def importar_rpgm(
             if warning_for_key:
                 warning = warning_for_key
                 warnings.append(warning)
+                entry["warnings"].append(warning)
                 log.write(f"[AVISO] {warning}\n")
 
             caminho = resolved_targets.get(chave_arquivo)
             if caminho is not None:
                 phs = p_map.get(chave_arquivo, [])
-                if caminho == plugin_config:
-                    _reintegrar_plugin_labels(caminho, t_map[chave_arquivo], phs, validate_only=False)
-                    log.write(f"[OK] {PLUGIN_LABELS_BLOCK}: rótulos de plugins compatíveis conferidos.\n")
-                    continue
-                reintegrar_json(
-                    caminho,
-                    t_map[chave_arquivo],
-                    phs,
-                    log,
-                    display_name=arq_original,
-                    safe_only=safe_only,
-                )
+                try:
+                    if caminho == plugin_config:
+                        changed = _reintegrar_plugin_labels(caminho, t_map[chave_arquivo], phs, validate_only=False)
+                        log.write(f"[OK] {PLUGIN_LABELS_BLOCK}: rótulos de plugins compatíveis conferidos.\n")
+                    else:
+                        changed = reintegrar_json(caminho, t_map[chave_arquivo], phs, log,
+                                                  display_name=arq_original, safe_only=safe_only)
+                except (OSError, ValueError) as exc:
+                    warning = f"{arq_original}: {exc}"
+                    entry["warnings"].append(warning)
+                    entry["status"] = "Falha ao gravar"
+                    warnings.append(warning)
+                    log.write(f"[ERRO] {warning}\n")
+                    return finish_report(False, "Não foi possível concluir a importação. Confira o relatório para ver o que foi aplicado.")
+                reused = sum(row[3] is not None for row in memory_plan["blocks"][chave_arquivo]) if memory_plan else 0
+                entry.update(status="Conferido", applied=len(t_map[chave_arquivo]), changed=changed, reused=reused)
             else:
+                entry["status"] = "Não aplicado"
                 if warning_for_key and "ambíguo" in warning_for_key:
                     continue
                 if "/" not in str(arq_original) and "\\" not in str(arq_original):
@@ -1959,6 +2117,7 @@ def importar_rpgm(
                         f"Arquivo {arq_original} não encontrado dentro da pasta de dados RPGM ({data_desc})."
                     )
                 warnings.append(aviso)
+                entry["warnings"].append(aviso)
                 log.write(f"[AVISO] {aviso}\n")
 
         if install_overlay:
@@ -1974,6 +2133,13 @@ def importar_rpgm(
         message += f" Backup criado em: {backup_dir}"
     if overlay_ok:
         message += " Overlay RPGM instalado."
+    if review_originals:
+        from .rpgm_editor import capture_import_references
+        try:
+            capture_import_references(project, workspace, {mapa_arquivos[key]: path for key, path in resolved_targets.items()},
+                                      review_originals)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            warnings.append(f"Não foi possível guardar o original para a revisão RPG Maker: {exc}")
     if memory_path is not None:
         try:
             system = parse_json_safely(data_dir / "System.json")
@@ -1985,13 +2151,7 @@ def importar_rpgm(
         except (OSError, ValueError, KeyError, TypeError) as exc:
             warnings.append(f"Tradução aplicada, mas não foi possível atualizar a memória RPG Maker: {exc}")
 
-    return JobResult(
-        success=True,
-        message=message,
-        warnings=warnings,
-        generated_files=[str(log_path)],
-        log_file=str(log_path),
-    )
+    return finish_report(True, message)
 
 
 def parse_json_safely(path: Path) -> dict[str, Any] | list[Any] | None:

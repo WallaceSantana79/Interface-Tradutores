@@ -20,6 +20,61 @@ except ImportError:
 
 @unittest.skipIf(QApplication is None, "PySide6 não instalado")
 class PreviewExportTests(unittest.TestCase):
+    def test_rpgm_review_opens_blocking_row_and_valid_txt_imports_directly(self) -> None:
+        import json
+        from qt_preview import PAGE_IMPORT, PAGE_RPGM_REVIEW
+        from translator_core.orchestrator import exportar
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            root = Path(tmp)
+            project = root / "RPG game"
+            data = project / "data"
+            data.mkdir(parents=True)
+            source = data / "Map005.json"
+            original = json.dumps({"events": [None, {"pages": [{"list": [
+                {"code": 401, "parameters": ["Before."]},
+                {"code": 401, "parameters": ["Hello \\V[1]."]},
+            ]}]}]}).encode()
+            source.write_bytes(original)
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp, "INTERFACE_TRADUTORES_MEMORY_DIR": tmp}), patch(
+                "qt_preview.QSettings", return_value=QSettings(str(root / "settings.ini"), QSettings.IniFormat)
+            ):
+                window = MainWindow()
+                try:
+                    window.project_input.setText(str(project))
+                    window.engine_combo.setCurrentIndex(window.engine_combo.findData("rpgm"))
+                    self.assertFalse(window.nav_buttons[PAGE_RPGM_REVIEW].isHidden())
+                    workspace = window.rpgm_review_workspace()
+                    result = exportar("rpgm", project, workspace.parent, rpgm_safe_only=True)
+                    self.assertTrue(result.success, result.message)
+                    window.export_project, window.export_engine = str(project), "rpgm"
+                    window.generated_path = workspace / "rpgm_translations.txt"
+                    txt = workspace / "translated.txt"
+                    txt.write_text(window.generated_path.read_text(encoding="utf-8").replace("Hello [PLACEHOLDER_0].", "Ola."), encoding="utf-8")
+                    window.translated_input.setText(str(txt))
+                    window.show_page(PAGE_IMPORT)
+                    with patch("qt_preview.choose_issue", side_effect=lambda *args: args[2][0]), patch("qt_preview.ImportWorker") as worker:
+                        window.start_import()
+                        worker.assert_not_called()
+                    page = window.rpgm_review_page
+                    self.assertEqual(window.stack.currentIndex(), PAGE_RPGM_REVIEW)
+                    self.assertIn("Mapa 5", page.location.text())
+                    self.assertIn("V[1]", page.issues[0].reason)
+                    self.assertEqual(page.context_fields[0][2].toPlainText(), "Before.")
+                    page.translation.setPlainText("Ola [PLACEHOLDER_0].")
+                    self.assertTrue(page.save())
+                    self.assertEqual(source.read_bytes(), original)
+                    window.show_page(PAGE_IMPORT)
+                    with patch("qt_preview.choose_issue") as popup, patch("qt_preview.QThread") as thread, patch("qt_preview.ImportWorker"):
+                        window.start_import()
+                        popup.assert_not_called()
+                        thread.return_value.start.assert_called_once()
+                    window.import_thread = None
+                finally:
+                    window.close()
+                    app.processEvents()
+
     def test_rpgm_memory_manager_and_export_confirmation(self) -> None:
         from translator_core import rpgm_memory
         from qt_preview import PAGE_MEMORY
@@ -115,6 +170,8 @@ class PreviewExportTests(unittest.TestCase):
                                    window.renpy_settings, window.nav_buttons[7]):
                         self.assertTrue(widget.isHidden())
                     self.assertFalse(window.rpgm_overlay_check.isHidden())
+                    self.assertFalse(window.rpgm_backup_button.isHidden())
+                    self.assertTrue(window.backup_manager_button.isHidden())
                     self.assertTrue(window.plugin_labels_check.isHidden())
                     compatible = root / "Another MZ game"
                     (compatible / "data").mkdir(parents=True)
@@ -159,6 +216,8 @@ class PreviewExportTests(unittest.TestCase):
                     self.assertEqual(window.translation_provider.currentData(), CHROME_LOCAL)
                     self.assertFalse(window.force_language_check.isHidden())
                     self.assertTrue(window.rpgm_overlay_check.isHidden())
+                    self.assertTrue(window.rpgm_backup_button.isHidden())
+                    self.assertFalse(window.backup_manager_button.isHidden())
                 finally:
                     window.close()
                     app.processEvents()
@@ -228,6 +287,56 @@ class PreviewExportTests(unittest.TestCase):
                     payload = json.loads(path.read_bytes())
                     self.assertEqual(payload["events"][1]["pages"][0]["list"][0]["parameters"], ["Ola \\V[1]."])
                     self.assertTrue(window.open_imported_game_button.isEnabled())
+                    self.assertTrue(window.rpgm_export_report_button.isEnabled())
+                    self.assertTrue(window.rpgm_import_report_button.isEnabled())
+                    with patch("qt_preview.QDialog.exec") as opened:
+                        window.rpgm_export_report_button.click()
+                        window.rpgm_import_report_button.click()
+                        self.assertEqual(opened.call_count, 2)
+                    self.assertFalse(window.rpgm_review_game_button.isHidden())
+                    window.rpgm_review_game_button.click()
+                    page = window.rpgm_review_page
+                    wait_for_idle(page, "thread")
+                    self.assertEqual(page.mode.currentIndex(), 0)
+                    self.assertIsNone(page.model.doc.txt)
+                    self.assertEqual(page.original.toPlainText(), "Hello \\V[1].")
+                    self.assertEqual(page.translation.toPlainText(), "Ola [PLACEHOLDER_0].")
+                    page.set_mode_controls(True)
+                    self.assertTrue(page.original_button.isHidden())
+                    page.set_mode_controls(False)
+                    self.assertFalse(page.original_button.isHidden())
+                    self.assertFalse(page.memory.isChecked())
+                    page.translation.setPlainText("Oi [PLACEHOLDER_0].")
+                    self.assertTrue(page.save())
+                    updated = json.loads((update / "Map001.json").read_bytes())
+                    self.assertEqual(updated["events"][1]["pages"][0]["list"][0]["parameters"], ["Oi \\V[1]."])
+                finally:
+                    window.close()
+                    app.processEvents()
+
+    def test_rpgm_library_finds_legacy_but_project_blocks_translation(self) -> None:
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            root = Path(tmp)
+            project = root / "Legacy"
+            project.mkdir()
+            (project / "Game.rgss3a").touch()
+            found, warnings = scan_game_folders([str(root)])
+            self.assertEqual(found, [(str(project.resolve()), "rpgm")])
+            self.assertFalse(warnings)
+            settings = QSettings(str(root / "settings.ini"), QSettings.IniFormat)
+            with patch("qt_preview.QSettings", return_value=settings):
+                window = MainWindow()
+                try:
+                    window.remember_project(str(project), "rpgm")
+                    card = window.library.item(0).data(Qt.UserRole + 1)
+                    self.assertEqual(card["engine"].split(), ["RPGM", "VX", "Ace"])
+                    self.assertIn("não suportada", card["status"])
+                    window.engine_combo.setCurrentIndex(window.engine_combo.findData("rpgm"))
+                    window.project_input.setText(str(project))
+                    self.assertIn("VX Ace", window.rpgm_version_status.text())
+                    self.assertFalse(window.export_button.isEnabled())
+                    self.assertTrue(window.rpgm_export_report_button.isHidden())
                 finally:
                     window.close()
                     app.processEvents()

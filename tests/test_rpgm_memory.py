@@ -56,8 +56,9 @@ class RpgmMemoryTests(unittest.TestCase):
 
     def test_versions_new_old_and_empty_txt(self):
         old = self.game("Farm-v0.4-pc", [["Hi \\V[1].", "Removed", "I am tired.", "Old text"], ["I am tired."]])
-        self.assertEqual(self.export(old).report, {"total": 5, "reused": 0, "new": 5,
-                                                  "files": [{"path": "Map001.json", "new": 5}]})
+        report = self.export(old).report
+        self.assertEqual((report["total"], report["reused"], report["new"]), (5, 0, 5))
+        self.assertEqual([entry["path"] for entry in report["files"] if entry["new"]], ["Map001.json"])
         result = self.apply(old, ["Oi [PLACEHOLDER_0].", "Saiu", "Estou cansada.", "Texto antigo", "Estou cansado."])
         self.assertTrue(result.success, result.message)
         store = memory_path(old, old / "data")
@@ -89,7 +90,8 @@ class RpgmMemoryTests(unittest.TestCase):
         separate = self.game("Different-v1.1", [["Same"]])
         self.assertNotEqual(memory_path(first, first / "data"), memory_path(separate, separate / "data"))
         self.assertEqual(self.export(separate).report["reused"], 0)
-        self.assertIsNone(self.export(separate, memory=False).report)
+        report = self.export(separate, memory=False).report
+        self.assertEqual((report["reused"], report["new"]), (0, 1))
 
     def test_failed_import_preserves_file_and_does_not_learn(self):
         first = self.game("Farm-v1.0", [["Hello \\V[1]."]])

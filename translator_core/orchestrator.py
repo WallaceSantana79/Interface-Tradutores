@@ -25,6 +25,8 @@ from .rpgm_core import (
     importar_rpgm,
     resolve_rpgm_data_dir,
     rpgm_export_uses_only_memory,
+    detectar_versao_rpgm,
+    rpgm_unsupported_message,
 )
 from .unity_core import (
     MAP_FILENAME as UNITY_MAP,
@@ -85,6 +87,8 @@ def _validate_project_directory(engine: str, project_dir: Path, renpy_language: 
                 f"A pasta de tradução '{renpy_language}' não contém arquivos .rpy. Gere as traduções no launcher Ren'Py.",
             )
     elif engine == ENGINE_RPGM:
+        if unsupported := rpgm_unsupported_message(detectar_versao_rpgm(project_dir)):
+            return JobResult(False, unsupported)
         data_dir = resolve_rpgm_data_dir(project_dir)
         if data_dir is None:
             return JobResult(

@@ -155,6 +155,37 @@ def update_memory(path: Path, blocks: dict, applied: dict[str, list[str]], *, ti
                 count += 1
     if count == 0:
         return 0
+    _write_payload(path, payload, title)
+    return count
+
+
+def save_review_edits(path: Path, edits: list) -> int:
+    payload = _read_payload(path) if path.exists() else {"version": 1, "entries": {}}
+    groups = {}
+    for (source, tags, context), previous, edited in edits:
+        groups.setdefault((source, tags, context), set()).add((previous, edited))
+    count = 0
+    for (source, tags, context), values in groups.items():
+        if len(values) != 1:
+            continue
+        (previous, edited), = values
+        if source == edited:
+            continue
+        stored_tags = list(tags)
+        entry = payload["entries"].setdefault(source_key(source, stored_tags),
+                                              {"source": source, "placeholders": stored_tags, "contexts": {}})
+        variants = entry["contexts"].get(context, [])
+        if variants and variants != [previous] and variants != [edited]:
+            continue
+        if variants != [edited]:
+            entry["contexts"][context] = [edited]
+            count += 1
+    if count:
+        _write_payload(path, payload)
+    return count
+
+
+def _write_payload(path: Path, payload: dict, title: str = "") -> None:
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     payload.setdefault("created_at", _timestamp(path.stat().st_mtime) if path.exists() else now)
     payload["updated_at"] = now
@@ -170,7 +201,6 @@ def update_memory(path: Path, blocks: dict, applied: dict[str, list[str]], *, ti
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
-    return count
 
 
 def expand_plan(plan: dict, translated: dict, placeholders: dict) -> tuple[dict, dict]:

@@ -96,9 +96,17 @@ Para executar o app distribuído no Linux, rode o binário `InterfaceTradutores`
 
 Na Visão geral, a biblioteca permite adicionar pastas de jogos, alternar entre grade e lista e atualizar a busca. O duplo clique tenta abrir o jogo.
 
-Nos jogos RPG Maker, a biblioteca mostra o tipo e a versão da engine disponíveis no script do jogo (por exemplo, `RPGM MZ 1.10.0`). O fluxo RPGM trabalha com os JSON de MV/MZ. **Instalar overlay de diálogo RPG Maker** é opcional e vem desmarcado; sem ele, a importação não altera os plugins do jogo. Se uma exportação antiga não passar na validação de quantidade ou placeholders, gere um TXT novo antes de importar.
+Nos jogos RPG Maker, a biblioteca mostra o tipo e a versão da engine disponíveis no script do jogo (por exemplo, `RPGM MZ 1.10.0`). O fluxo RPGM trabalha com os JSON de MV/MZ. **Instalar overlay de diálogo RPG Maker** é opcional e vem desmarcado. Se uma exportação antiga não passar na validação de quantidade ou placeholders, gere um TXT novo antes de importar.
 
-O fluxo RPG Maker no app exporta diálogos, escolhas e campos conhecidos de banco de dados. Não traduz scripts, comandos de plugins nem arquivos de configuração por heurística. Use o TXT manualmente ou escolha **Argos** para traduzir inglês → PT-BR offline, com progresso retomável. O app verifica se o TXT pertence ao projeto atual e se os arquivos de origem continuam iguais aos da exportação antes de aplicar. A memória de tradução e a revisão com contexto ainda são exclusivas do Ren'Py.
+O fluxo RPG Maker no app exporta diálogos, escolhas, campos conhecidos de banco de dados e os termos padrão de interface de `System.json`. Não traduz scripts nem comandos de plugins por heurística. Use o TXT manualmente ou escolha **Argos** para traduzir inglês → PT-BR offline, com progresso retomável. O app verifica se os arquivos de origem continuam iguais aos da exportação antes de aplicar. A revisão com edição e falas vizinhas ainda é exclusiva do Ren'Py.
+
+**Memória RPG Maker:** com **Reaproveitar traduções anteriores (RPG Maker)** marcado, o app aprende com importações bem-sucedidas e envia ao TXT apenas textos ainda não reaproveitados. Se todos vierem da memória, o TXT fica vazio e pode ser importado diretamente. O fluxo automático pula o Argos nesse caso. As memórias são separadas das do Ren'Py, em `%LOCALAPPDATA%\InterfaceTradutores\translation_memory\rpgm` no Windows.
+
+Na barra lateral, abra **Memórias** e escolha **RPG Maker** para listar, abrir, copiar ou excluir memórias sem alterar o jogo. Em **Exportar**, a preferência de reaproveitamento é salva por projeto. Quando já há memória e a opção está marcada, o app pergunta se você quer usá-la, exportar sem ler nem atualizar a memória desta vez ou cancelar. O resumo mostra quantos textos foram reaproveitados e os arquivos com mais pendências.
+
+O RPG Maker usa o título de `System.json` e o nome-base da pasta para associar versões. Para reaproveitar entre versões, mantenha o título e nomes como `MeuJogo-v0.4` e `MeuJogo-v0.5`. O texto e os códigos devem coincidir exatamente. Se houver variantes, o app só reutiliza quando o contexto registrado (por exemplo mapa, evento e página) as distingue. Comece com os arquivos da versão no idioma original: o app não reconstrói pares de tradução só a partir de um jogo já traduzido. Exportações antigas continuam importáveis pelo fluxo anterior, mas não criam memória automaticamente.
+
+Quando o jogo tem plugins ativos com rótulos reconhecidos, **Incluir textos de plugins compatíveis** adiciona esses campos de exibição ao TXT. A detecção usa o nome e a estrutura do plugin, não o título do jogo. **Ver cobertura dos plugins** lista os plugins incluíveis e os que serão mantidos intactos. A opção vem desmarcada no primeiro uso e lembra a escolha por projeto. O resultado da exportação confirma se os rótulos foram incluídos. A importação desse bloco sempre faz backup de `js/plugins.js`. IDs, scripts, códigos de cor e marcadores como `%year` são preservados. Nomes de estações usados pela agricultura, chaves de categoria como `Raw` e atalhos de teclado não fazem parte dessas regras. Gere uma nova exportação para incluir esses textos.
 
 Na tela **Tradução automática** existe a opção **Exportar + traduzir + importar automaticamente**.
 Ela exporta, traduz com o serviço selecionado e segue para a importação normal. O Google não oficial pede confirmação antes de enviar textos pela internet; o Ollama processa localmente. Se uma etapa falhar ou for cancelada, o TXT exportado permanece disponível para o fluxo manual.
@@ -141,7 +149,7 @@ Por padrão, a opção **Reaproveitar traduções anteriores (Ren'Py)** fica ati
 - A importação combina as traduções reaproveitadas com as novas e atualiza a memória ao finalizar.
 - Se não houver fala nova, o fluxo automático pula a tradução e importa diretamente a partir da memória.
 - O arquivo interno `renpy_export_plan.json`, no workspace Ren'Py, mantém a sequência completa necessária para a importação. Não edite ou remova esse arquivo entre exportar e importar.
-- A tela **Memórias Ren'Py** lista as memórias salvas com quantidade de falas, datas e tamanho. Ela permite abrir o JSON, abrir a pasta, salvar uma cópia ou excluir uma memória específica. A exclusão não altera os arquivos do jogo.
+- Na tela **Memórias**, escolha **Ren'Py** para listar as memórias salvas com quantidade de falas, datas e tamanho. Ela permite abrir o JSON, abrir a pasta, salvar uma cópia ou excluir uma memória específica. A exclusão não altera os arquivos do jogo.
 
 O reaproveitamento usa correspondência exata do texto original protegido. Uma fala que o desenvolvedor alterou é tratada como nova, mesmo que a alteração seja pequena.
 

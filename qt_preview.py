@@ -71,7 +71,11 @@ from translator_core.unofficial_translate import (
     translate_renpy_unofficial,
 )
 from translator_core.user_paths import downloads_directory
-from translator_core.rpgm_core import SAFE_EXPORT_FILENAME as RPGM_SAFE_EXPORT, detectar_versao_rpgm
+from translator_core.rpgm_core import (
+    SAFE_EXPORT_FILENAME as RPGM_SAFE_EXPORT, detectar_versao_rpgm, inspect_rpgm_plugin_labels,
+    rpgm_export_uses_only_memory,
+)
+from translator_core import rpgm_memory
 from translator_core.unity_core import detectar_tabelas_idioma_unity, set_unity_selected_table_for_project
 from translator_core.renpy_core import expected_new_counts_from_plan
 from translator_core.renpy_review import list_backups, list_history, record_history, restore_backup
@@ -185,18 +189,20 @@ class LibraryScanWorker(QObject):
 class ExportWorker(QObject):
     finished = Signal(object)
 
-    def __init__(self, engine: str, project: str, reuse: bool, language: str = "portuguese", allow_identity_conflict: bool = False, excluded_folders: list[str] | None = None) -> None:
+    def __init__(self, engine: str, project: str, reuse: bool, language: str = "portuguese", allow_identity_conflict: bool = False, excluded_folders: list[str] | None = None, *, plugin_labels: bool = False) -> None:
         super().__init__()
         self.engine, self.project, self.reuse = engine, project, reuse
         self.language = language
         self.allow_identity_conflict = allow_identity_conflict
         self.excluded_folders = excluded_folders or []
+        self.plugin_labels = plugin_labels
 
     def run(self) -> None:
         try:
             result = exportar(self.engine, self.project, preview_workspace_root(), use_translation_memory=self.reuse,
                               renpy_language=self.language, allow_identity_conflict=self.allow_identity_conflict,
-                              renpy_excluded_folders=self.excluded_folders, rpgm_safe_only=self.engine == "rpgm")
+                              renpy_excluded_folders=self.excluded_folders, rpgm_safe_only=self.engine == "rpgm",
+                              rpgm_plugin_labels=self.plugin_labels, rpgm_use_translation_memory=self.reuse)
         except Exception as exc:
             from translator_core.models import JobResult
             result = JobResult(False, f"Falha na exportação: {exc}")
@@ -622,7 +628,7 @@ class MainWindow(QMainWindow):
             ("Exportar", self._build_export_page()),
             ("Tradução automática", self._build_translation_page()),
             ("Importar", self._build_import_page()),
-            ("Memórias Ren'Py", self._build_memory_page()),
+            ("Memórias", self._build_memory_page()),
             ("Configurações", self._build_settings_page()),
             ("Revisão Ren'Py", self._build_review_page()),
         ]
@@ -820,6 +826,8 @@ class MainWindow(QMainWindow):
             elif engine == "rpgm" and path.is_dir():
                 version = detectar_versao_rpgm(path)
             memory = (translation_memory_root() / f"{_memory_game_key(path)}.json").is_file() if engine == "renpy" else False
+            if engine == "rpgm":
+                memory = rpgm_memory.has_memory(path)
             status = "Traduzido neste app" if entry.get("translated") else "Tradução não confirmada"
             item = QListWidgetItem(path.name)
             item.setData(Qt.UserRole, entry)
@@ -989,11 +997,41 @@ class MainWindow(QMainWindow):
         layout.addWidget(choose, alignment=Qt.AlignLeft)
         self.reuse_check = QCheckBox("Reaproveitar traduções anteriores (Ren'Py)")
         self.reuse_check.setChecked(True)
-        layout.addWidget(self.reuse_check)
-        self.rpgm_export_hint = QLabel("RPG Maker MV/MZ: exporta diálogos, escolhas e campos conhecidos. Scripts e plugins ficam intactos.")
+        self.reuse_check.toggled.connect(self.save_rpgm_memory_preference)
+        memory_actions = QHBoxLayout()
+        memory_actions.addWidget(self.reuse_check)
+        self.rpgm_memory_button = QPushButton("Gerenciar memórias RPG Maker")
+        self.rpgm_memory_button.clicked.connect(lambda: self.open_memory_manager("rpgm"))
+        memory_actions.addWidget(self.rpgm_memory_button)
+        memory_actions.addStretch()
+        layout.addLayout(memory_actions)
+        self.rpgm_memory_status = QLabel()
+        self.rpgm_memory_status.setObjectName("muted")
+        self.rpgm_memory_status.setWordWrap(True)
+        layout.addWidget(self.rpgm_memory_status)
+        self.memory_preference_project: str | None = None
+        self.rpgm_memory_available = False
+        self.renpy_reuse_preference = True
+        self.rpgm_export_hint = QLabel("RPG Maker MV/MZ: exporta diálogos, escolhas, termos padrão da interface e campos conhecidos.")
         self.rpgm_export_hint.setWordWrap(True)
         self.rpgm_export_hint.setObjectName("muted")
         layout.addWidget(self.rpgm_export_hint)
+        self.plugin_labels_check = QCheckBox("Incluir textos de plugins compatíveis")
+        self.plugin_labels_check.setToolTip("Exporta só os campos de exibição reconhecidos nos plugins do jogo. A importação cria backup.")
+        self.plugin_labels_check.toggled.connect(self.save_plugin_label_preference)
+        plugin_row = QHBoxLayout()
+        plugin_row.addWidget(self.plugin_labels_check)
+        self.plugin_labels_details = QPushButton("Ver cobertura dos plugins")
+        self.plugin_labels_details.clicked.connect(self.show_plugin_label_coverage)
+        plugin_row.addWidget(self.plugin_labels_details)
+        plugin_row.addStretch()
+        layout.addLayout(plugin_row)
+        self.plugin_labels_status = QLabel()
+        self.plugin_labels_status.setObjectName("muted")
+        self.plugin_labels_status.setWordWrap(True)
+        layout.addWidget(self.plugin_labels_status)
+        self.plugin_labels_project: str | None = None
+        self.plugin_label_coverage = None
         self.folder_filter_button = QPushButton("Escolher pastas Ren'Py a ignorar")
         self.folder_filter_button.clicked.connect(self.choose_renpy_excluded_folders)
         self.folder_filter_button.setVisible(self.engine_combo.currentData() == "renpy")
@@ -1247,7 +1285,7 @@ class MainWindow(QMainWindow):
         self.restore_translation_button.setEnabled(not busy and not current and bool(self.settings.value(f"translation/last_{engine}_export")))
         self.export_pending_button.setEnabled(not busy and has_progress)
         self.import_pending_button.setEnabled(not busy and has_progress)
-        self.translate_button.setEnabled(not busy and current)
+        self.translate_button.setEnabled(not busy and current and not self._rpgm_memory_only())
         self.auto_button.setEnabled(not busy and bool(self.project_input.text().strip()))
 
     def restore_translation_export(self) -> None:
@@ -1326,6 +1364,9 @@ class MainWindow(QMainWindow):
         if not self._has_current_export():
             self.automatic_flow = False
             QMessageBox.warning(self, "Tradução local", "Exporte os textos do projeto selecionado antes de iniciar a tradução.")
+            return
+        if self._rpgm_memory_only():
+            self.show_page(PAGE_IMPORT)
             return
         provider = self.translation_provider.currentData()
         model = self.ollama_model.text().strip()
@@ -1995,16 +2036,20 @@ class MainWindow(QMainWindow):
     def refresh_engine_workflow(self) -> None:
         engine = self.engine_combo.currentData()
         renpy = engine == "renpy"
-        for widget in (self.nav_buttons[PAGE_REVIEW], self.nav_buttons[PAGE_MEMORY], self.reuse_check,
+        for widget in (self.nav_buttons[PAGE_REVIEW],
                        self.force_language_check, self.argos_reuse_google, self.renpy_settings,
                        self.memory_count_card, self.phrase_count_card):
             widget.setVisible(renpy)
+        self.reuse_check.setVisible(engine in ("renpy", "rpgm"))
+        memory_engine = "RPG Maker" if engine == "rpgm" else "Ren'Py"
+        self.reuse_check.setText(f"Reaproveitar traduções anteriores ({memory_engine})")
         self.rpgm_overlay_check.setVisible(engine == "rpgm")
         self.rpgm_export_hint.setVisible(engine == "rpgm")
         recovery = engine in ("renpy", "rpgm")
         for widget in (self.restore_translation_button, self.export_pending_button, self.import_pending_button):
             widget.setVisible(recovery)
-        if not renpy and self.stack.currentIndex() in (PAGE_MEMORY, PAGE_REVIEW):
+        self.rpgm_memory_button.setVisible(engine == "rpgm")
+        if not renpy and self.stack.currentIndex() == PAGE_REVIEW:
             self.show_page(PAGE_PROJECT)
         providers = ENGINE_PROVIDERS[engine]
         key = "translation/provider" if renpy else f"translation/provider/{engine}"
@@ -2024,6 +2069,22 @@ class MainWindow(QMainWindow):
 
     def refresh_export_context(self) -> None:
         current = self._has_current_export()
+        raw = self.project_input.text().strip()
+        plugin_project = str(Path(raw).resolve()) if raw and self.engine_combo.currentData() == "rpgm" else None
+        self.refresh_export_memory_preference(plugin_project)
+        if plugin_project != self.plugin_labels_project:
+            self.plugin_labels_project = plugin_project
+            self.plugin_label_coverage = inspect_rpgm_plugin_labels(plugin_project) if plugin_project else None
+            previous = self.plugin_labels_check.blockSignals(True)
+            self.plugin_labels_check.setChecked(bool(
+                self.plugin_label_coverage and self.plugin_label_coverage.supported
+                and self.settings.value(self.plugin_label_setting_key(plugin_project), False, type=bool)
+            ))
+            self.plugin_labels_check.blockSignals(previous)
+        coverage = self.plugin_label_coverage
+        self.plugin_labels_check.setVisible(bool(coverage and coverage.supported))
+        self.plugin_labels_details.setVisible(bool(coverage and (coverage.supported or coverage.skipped or coverage.warning)))
+        self.update_plugin_labels_status()
         summary = f"Projeto exportado: {self.export_project}" if current else "Exporte os textos do projeto selecionado para continuar."
         self.translation_summary.setText(summary + (f"\nTXT: {self.generated_path}" if current else ""))
         self.import_summary.setText(summary)
@@ -2036,6 +2097,100 @@ class MainWindow(QMainWindow):
         self.open_imported_game_button.setEnabled(last_import)
         self.open_import_log_button.setEnabled(bool(last_import and self.import_log_path and Path(self.import_log_path).is_file()))
         self.update_translation_recovery()
+
+    def refresh_export_memory_preference(self, project: str | None) -> None:
+        if project != self.memory_preference_project or project is None:
+            self.memory_preference_project = project
+            checked = self.renpy_reuse_preference
+            if project:
+                checked = self.settings.value(f"rpgm/memory/{self.project_settings_key(project)}", True, type=bool)
+            previous = self.reuse_check.blockSignals(True)
+            self.reuse_check.setChecked(checked)
+            self.reuse_check.blockSignals(previous)
+        self.rpgm_memory_available = bool(project and rpgm_memory.has_memory(Path(project)))
+        self.update_rpgm_memory_status()
+
+    def save_rpgm_memory_preference(self, checked: bool) -> None:
+        if self.engine_combo.currentData() == "renpy":
+            self.renpy_reuse_preference = checked
+        elif self.memory_preference_project:
+            key = self.project_settings_key(self.memory_preference_project)
+            self.settings.setValue(f"rpgm/memory/{key}", checked)
+        self.update_rpgm_memory_status()
+
+    def update_rpgm_memory_status(self) -> None:
+        rpgm = self.engine_combo.currentData() == "rpgm"
+        if not self.reuse_check.isChecked():
+            message = "Desativada: esta exportação não reaproveita nem atualiza a memória."
+        elif self.rpgm_memory_available:
+            message = "Memória salva encontrada. Você pode usá-la ou ignorá-la ao exportar."
+        else:
+            message = "A memória será criada após a primeira importação com traduções aplicadas."
+        self.rpgm_memory_status.setText(message)
+        self.rpgm_memory_status.setVisible(rpgm)
+
+    def _rpgm_memory_only(self) -> bool:
+        if self.export_engine != "rpgm" or not self._has_current_export():
+            return False
+        try:
+            return self.generated_path.stat().st_size == 0 and rpgm_export_uses_only_memory(self.generated_path.parent)
+        except OSError:
+            return False
+
+    @staticmethod
+    def project_settings_key(project: str) -> str:
+        return hashlib.sha256(os.path.normcase(project).encode("utf-8")).hexdigest()
+
+    def plugin_label_setting_key(self, project: str) -> str:
+        return f"rpgm/plugin_labels/{self.project_settings_key(project)}"
+
+    def save_plugin_label_preference(self, checked: bool) -> None:
+        if self.plugin_labels_project and self.plugin_label_coverage and self.plugin_label_coverage.supported:
+            self.settings.setValue(self.plugin_label_setting_key(self.plugin_labels_project), checked)
+        self.update_plugin_labels_status()
+
+    def update_plugin_labels_status(self) -> None:
+        coverage = self.plugin_label_coverage
+        message = ""
+        if coverage and coverage.supported:
+            count = len(coverage.supported)
+            message = (f"Rótulos de {count} plugin(s) compatíveis entram na próxima exportação."
+                       if self.plugin_labels_check.isChecked() else
+                       f"Rótulos de {count} plugin(s) compatíveis ficam fora do TXT até marcar a opção acima.")
+        elif coverage and coverage.warning:
+            message = coverage.warning
+        elif coverage and coverage.skipped:
+            message = "Nenhum rótulo de plugin compatível encontrado. Os plugins ficam intactos."
+        self.plugin_labels_status.setText(message)
+        self.plugin_labels_status.setVisible(bool(message))
+
+    def show_plugin_label_coverage(self) -> None:
+        coverage = self.plugin_label_coverage
+        if coverage is None:
+            return
+        if coverage.warning:
+            QMessageBox.information(self, "Cobertura de plugins", coverage.warning)
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Cobertura de plugins RPG Maker")
+        dialog.resize(560, 420)
+        layout = QVBoxLayout(dialog)
+        hint = QLabel("Só os campos de exibição reconhecidos serão exportados se a opção estiver marcada.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        details = QPlainTextEdit()
+        details.setReadOnly(True)
+        details.setPlainText(
+            f"Com rótulos reconhecidos ({len(coverage.supported)}):\n"
+            + ("\n".join(coverage.supported) or "Nenhum")
+            + f"\n\nMantidos intactos ({len(coverage.skipped)}):\n"
+            + ("\n".join(coverage.skipped) or "Nenhum")
+        )
+        layout.addWidget(details)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
 
     def review_session_key(self, doc):
         # The map and original export identify the session; editing the translated
@@ -2638,7 +2793,14 @@ class MainWindow(QMainWindow):
             self.show_page(1)
             return
         engine = str(self.engine_combo.currentData())
-        identity_conflict = translation_memory_identity_conflict(project) if engine == "renpy" and self.reuse_check.isChecked() else None
+        reuse = self.reuse_check.isChecked()
+        if engine == "rpgm" and reuse and rpgm_memory.has_memory(Path(project)):
+            choice = self.confirm_rpgm_memory()
+            if choice is None:
+                self.automatic_flow = False
+                return
+            reuse = choice
+        identity_conflict = translation_memory_identity_conflict(project) if engine == "renpy" and reuse else None
         if identity_conflict:
             answer = QMessageBox.warning(self, "Possível conflito de memória", identity_conflict + "\n\nReutilizar e atualizar esta memória mesmo assim?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if answer != QMessageBox.Yes:
@@ -2671,7 +2833,10 @@ class MainWindow(QMainWindow):
         self.translation_status.setText("Exportando textos. Aguarde...")
         self.export_thread = QThread(self)
         excluded = self.renpy_excluded_folders(project) if self.export_engine == "renpy" else []
-        self.export_worker = ExportWorker(self.export_engine, project, self.reuse_check.isChecked(), self.export_language, bool(identity_conflict), excluded)
+        self.export_worker = ExportWorker(
+            self.export_engine, project, reuse, self.export_language, bool(identity_conflict), excluded,
+            plugin_labels=engine == "rpgm" and self.plugin_labels_check.isChecked(),
+        )
         self.export_worker.moveToThread(self.export_thread)
         self.export_thread.started.connect(self.export_worker.run)
         self.export_worker.finished.connect(self.export_complete)
@@ -2681,6 +2846,21 @@ class MainWindow(QMainWindow):
         self.export_thread.finished.connect(self.export_thread.deleteLater)
         self.refresh_export_context()
         self.export_thread.start()
+
+    def confirm_rpgm_memory(self) -> bool | None:
+        dialog = QMessageBox(QMessageBox.Question, "Memória RPG Maker",
+                             "Há traduções salvas para este jogo. Quer reaproveitá-las nesta exportação?",
+                             QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, self)
+        dialog.setTextFormat(Qt.PlainText)
+        dialog.setInformativeText("Se exportar sem a memória, ela não será lida nem atualizada neste fluxo.")
+        dialog.button(QMessageBox.Yes).setText("Usar memória")
+        dialog.button(QMessageBox.No).setText("Exportar sem memória")
+        dialog.button(QMessageBox.Cancel).setText("Cancelar")
+        dialog.setDefaultButton(QMessageBox.Yes)
+        answer = dialog.exec()
+        if answer == QMessageBox.Cancel:
+            return None
+        return answer == QMessageBox.Yes
 
     @Slot()
     def export_worker_stopped(self) -> None:
@@ -2701,6 +2881,17 @@ class MainWindow(QMainWindow):
         if self.export_engine in ("renpy", "rpgm"):
             self.settings.setValue(f"translation/last_{self.export_engine}_export", self._translation_scope())
         self.translated_input.setText(str(self.generated_path) if self.export_engine != "rpgm" else "")
+        if self._rpgm_memory_only():
+            self.translated_input.setText(str(self.generated_path))
+        if self.export_engine == "rpgm" and result.report:
+            result.message += (f" Total: {result.report['total']}; reaproveitados: {result.report['reused']}; "
+                               f"para traduzir: {result.report['new']}.")
+            if not result.report["new"]:
+                result.message += " Nenhum texto novo. Continue diretamente para a importação."
+            top = sorted(result.report["files"], key=lambda item: item["new"], reverse=True)
+            pending = [f"{item['path']}: {item['new']}" for item in top[:5] if item["new"]]
+            if pending:
+                result.message += "\nArquivos com mais textos para traduzir: " + "; ".join(pending) + "."
         self.export_status.setText("\n".join([result.message, *result.warnings, f"TXT: {self.generated_path}"]))
         self.translation_status.setText(f"TXT exportado: {self.generated_path}")
         self.refresh_export_context()
@@ -2728,7 +2919,7 @@ class MainWindow(QMainWindow):
             return
         if self.automatic_flow:
             counts = expected_new_counts_from_plan(self.generated_path.parent) if self.export_engine == "renpy" else None
-            if counts is not None and sum(counts.values()) == 0:
+            if self._rpgm_memory_only() or (counts is not None and sum(counts.values()) == 0):
                 self.export_thread.finished.connect(lambda: QTimer.singleShot(0, self.start_import))
             else:
                 self.export_thread.finished.connect(lambda: QTimer.singleShot(0, self.start_local_translation))
@@ -2786,15 +2977,27 @@ class MainWindow(QMainWindow):
 
     def _build_memory_page(self) -> QWidget:
         page, layout = self._page_shell(
-            "Memórias Ren'Py",
+            "Memórias de tradução",
             "Acompanhe e mantenha as traduções reaproveitáveis sem alterar arquivos dos jogos.",
         )
-        location = QLabel(f"Pasta: {translation_memory_root()}")
-        location.setObjectName("muted")
-        location.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        layout.addWidget(location)
+        filters = QHBoxLayout()
+        filters.addWidget(QLabel("Engine"))
+        self.memory_engine = QComboBox()
+        self.memory_engine.addItem("Ren'Py", "renpy")
+        self.memory_engine.addItem("RPG Maker", "rpgm")
+        self.memory_engine.currentIndexChanged.connect(self.refresh_memory_table)
+        filters.addWidget(self.memory_engine)
+        filters.addStretch()
+        layout.addLayout(filters)
+        self.memory_location = QLabel()
+        self.memory_location.setObjectName("muted")
+        self.memory_location.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.memory_location)
+        self.memory_summary = QLabel()
+        self.memory_summary.setObjectName("muted")
+        layout.addWidget(self.memory_summary)
         self.memory_table = QTableWidget(0, 6)
-        self.memory_table.setHorizontalHeaderLabels(["Jogo", "Falas", "Criada", "Atualizada", "Tamanho", "Estado"])
+        self.memory_table.setHorizontalHeaderLabels(["Jogo", "Textos", "Criada", "Atualizada", "Tamanho", "Estado"])
         self.memory_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.memory_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.memory_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -2838,6 +3041,9 @@ class MainWindow(QMainWindow):
         self.breadcrumb.setText(self.nav_buttons[index].text().upper())
         if index in (PAGE_EXPORT, PAGE_TRANSLATE, PAGE_IMPORT):
             self.refresh_export_context()
+        if index == PAGE_MEMORY and current != PAGE_MEMORY:
+            self.select_memory_engine(self.engine_combo.currentData())
+            self.refresh_memory_table()
         if index == PAGE_REVIEW and load_review and current != PAGE_REVIEW:
             self.load_review_page()
         return True
@@ -2859,13 +3065,46 @@ class MainWindow(QMainWindow):
 
     def refresh_memory_data(self) -> None:
         try:
-            self.memory_rows = list_translation_memories()
+            renpy_memories = list_translation_memories()
         except OSError as exc:
             QMessageBox.critical(self, "Memórias Ren'Py", f"Não foi possível listar as memórias:\n{exc}")
             return
-        total_phrases = sum(item.entries_count for item in self.memory_rows)
-        self._update_metric_card(self.memory_count_card, str(len(self.memory_rows)))
+        total_phrases = sum(item.entries_count for item in renpy_memories)
+        self._update_metric_card(self.memory_count_card, str(len(renpy_memories)))
         self._update_metric_card(self.phrase_count_card, f"{total_phrases:,}".replace(",", "."))
+        if self.stack.currentIndex() == PAGE_MEMORY:
+            self.refresh_memory_table(renpy_memories=renpy_memories)
+
+    def select_memory_engine(self, engine: str) -> None:
+        index = self.memory_engine.findData(engine)
+        if index >= 0:
+            previous = self.memory_engine.blockSignals(True)
+            self.memory_engine.setCurrentIndex(index)
+            self.memory_engine.blockSignals(previous)
+
+    def open_memory_manager(self, engine: str) -> None:
+        if self.show_page(PAGE_MEMORY) and self.memory_engine.currentData() != engine:
+            self.select_memory_engine(engine)
+            self.refresh_memory_table()
+
+    def memory_folder(self) -> Path:
+        return rpgm_memory.memory_root() if self.memory_engine.currentData() == "rpgm" else translation_memory_root()
+
+    def refresh_memory_table(self, *_args, renpy_memories=None) -> None:
+        try:
+            if self.memory_engine.currentData() == "rpgm":
+                self.memory_rows = rpgm_memory.list_memories()
+            else:
+                self.memory_rows = list_translation_memories() if renpy_memories is None else renpy_memories
+        except OSError as exc:
+            QMessageBox.critical(self, "Memórias", f"Não foi possível listar as memórias:\n{exc}")
+            self.memory_rows = []
+        self.memory_location.setText(f"Pasta: {self.memory_folder()}")
+        self.memory_summary.setText(
+            f"{len(self.memory_rows)} memória(s) · {sum(item.entries_count for item in self.memory_rows)} texto(s)"
+            if self.memory_rows else "Nenhuma memória encontrada para esta engine."
+        )
+        self.memory_table.clearSelection()
         self.memory_table.setRowCount(len(self.memory_rows))
         for row, memory in enumerate(self.memory_rows):
             values = [
@@ -2891,7 +3130,7 @@ class MainWindow(QMainWindow):
     def selected_memory(self) -> RenpyTranslationMemoryInfo | None:
         selected = self.memory_table.selectionModel().selectedRows()
         if not selected:
-            QMessageBox.information(self, "Memórias Ren'Py", "Selecione uma memória na lista.")
+            QMessageBox.information(self, "Memórias", "Selecione uma memória na lista.")
             return None
         return self.memory_rows[selected[0].row()]
 
@@ -2901,9 +3140,12 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(memory.path)))
 
     def open_memory_folder(self) -> None:
-        folder = translation_memory_root()
-        folder.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+        folder = self.memory_folder()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+        except OSError as exc:
+            QMessageBox.critical(self, "Abrir pasta", str(exc))
 
     def backup_selected_memory(self) -> None:
         memory = self.selected_memory()
@@ -2911,29 +3153,33 @@ class MainWindow(QMainWindow):
             return
         filename, _ = QFileDialog.getSaveFileName(
             self,
-            "Salvar cópia da memória Ren'Py",
-            str(downloads_directory() / f"{memory.game_key}.json"),
-            "Memória Ren'Py (*.json)",
+            "Salvar cópia da memória",
+            str(downloads_directory() / memory.path.name),
+            "Memória de tradução (*.json)",
         )
         if not filename:
             return
         try:
-            backup_path = backup_translation_memory(memory.path, filename)
+            backup = rpgm_memory.backup_memory if self.memory_engine.currentData() == "rpgm" else backup_translation_memory
+            backup_path = backup(memory.path, filename)
         except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "Salvar cópia", str(exc))
             return
         QMessageBox.information(self, "Cópia salva", f"Memória salva em:\n{backup_path}")
 
     def delete_selected_memory(self) -> None:
+        if self.review_operations_busy():
+            QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar antes de excluir uma memória.")
+            return
         memory = self.selected_memory()
         if memory is None:
             return
         answer = QMessageBox.warning(
             self,
-            "Excluir memória Ren'Py",
+            "Excluir memória",
             (
                 f"Excluir permanentemente a memória de '{memory.game_key}'?\n\n"
-                f"Falas armazenadas: {memory.entries_count}\n"
+                f"Textos armazenados: {memory.entries_count}\n"
                 "Os arquivos do jogo não serão alterados."
             ),
             QMessageBox.Yes | QMessageBox.No,
@@ -2942,11 +3188,14 @@ class MainWindow(QMainWindow):
         if answer != QMessageBox.Yes:
             return
         try:
-            delete_translation_memory(memory.path)
+            delete = rpgm_memory.delete_memory if self.memory_engine.currentData() == "rpgm" else delete_translation_memory
+            delete(memory.path)
         except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "Excluir memória", str(exc))
             return
         self.refresh_memory_data()
+        self.refresh_library()
+        self.refresh_export_context()
 
 
 def main() -> int:

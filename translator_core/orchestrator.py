@@ -24,6 +24,7 @@ from .rpgm_core import (
     exportar_rpgm,
     importar_rpgm,
     resolve_rpgm_data_dir,
+    rpgm_export_uses_only_memory,
 )
 from .unity_core import (
     MAP_FILENAME as UNITY_MAP,
@@ -117,6 +118,8 @@ def exportar(
     allow_identity_conflict: bool = False,
     renpy_excluded_folders: list[str] | None = None,
     rpgm_safe_only: bool = False,
+    rpgm_plugin_labels: bool = False,
+    rpgm_use_translation_memory: bool = False,
 ) -> JobResult:
     normalized = normalize_engine(engine)
     project = Path(project_dir)
@@ -129,7 +132,8 @@ def exportar(
     if normalized == ENGINE_RENPY:
         return exportar_renpy(project, workspace, use_translation_memory=use_translation_memory, language=renpy_language, allow_identity_conflict=allow_identity_conflict, excluded_folders=renpy_excluded_folders)
     if normalized == ENGINE_RPGM:
-        return exportar_rpgm(project, workspace, safe_only=rpgm_safe_only)
+        return exportar_rpgm(project, workspace, safe_only=rpgm_safe_only, plugin_labels=rpgm_plugin_labels,
+                             use_translation_memory=rpgm_use_translation_memory)
     if normalized == ENGINE_UNITY:
         return exportar_unity(project, workspace)
     return JobResult(False, f"Engine não suportada: {engine}")
@@ -202,7 +206,7 @@ def pre_validar_importacao(
 
         t_map = rpgm_load_translations(translated)
         p_map = rpgm_load_placeholders(placeholders)
-        if not t_map:
+        if not t_map and not (rpgm_export_uses_only_memory(workspace) and not translated.read_text(encoding="utf-8-sig").strip()):
             return JobResult(False, "TXT traduzido não possui blocos válidos (RPGM).")
 
         for chave, tr_list in t_map.items():

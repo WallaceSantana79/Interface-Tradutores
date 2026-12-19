@@ -20,6 +20,77 @@ except ImportError:
 
 @unittest.skipIf(QApplication is None, "PySide6 não instalado")
 class PreviewExportTests(unittest.TestCase):
+    def test_rpgm_memory_manager_and_export_confirmation(self) -> None:
+        from translator_core import rpgm_memory
+        from qt_preview import PAGE_MEMORY
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            root = Path(tmp)
+            project = root / "Farm-v1.1"
+            data = project / "data"
+            data.mkdir(parents=True)
+            system = data / "System.json"
+            original = b'{"gameTitle":"Farm Test","terms":{"commands":["Save"]}}'
+            system.write_bytes(original)
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp, "INTERFACE_TRADUTORES_MEMORY_DIR": tmp}), patch(
+                "qt_preview.QSettings", return_value=QSettings(str(root / "settings.ini"), QSettings.IniFormat)
+            ):
+                memory = rpgm_memory.memory_path(project, data)
+                rpgm_memory.update_memory(memory, {"x": [["Save", [], "", None]]}, {"x": ["Salvar"]}, title="Farm Test")
+                renpy = root / "renpy" / "other.json"
+                renpy.parent.mkdir()
+                renpy.write_text('{"entries":{}}', encoding="utf-8")
+                window = MainWindow()
+                try:
+                    window.project_input.setText(str(project))
+                    window.engine_combo.setCurrentIndex(window.engine_combo.findData("rpgm"))
+                    window.show_page(PAGE_MEMORY)
+                    self.assertEqual(window.memory_engine.currentData(), "rpgm")
+                    self.assertEqual(window.memory_table.rowCount(), 1)
+                    self.assertEqual(window.memory_table.item(0, 0).text(), "Farm Test")
+                    window.memory_engine.setCurrentIndex(window.memory_engine.findData("renpy"))
+                    self.assertEqual(window.memory_table.item(0, 0).text(), "other")
+                    window.open_memory_manager("rpgm")
+                    window.memory_table.selectRow(0)
+                    with patch("qt_preview.QDesktopServices.openUrl", return_value=True) as opened:
+                        window.open_selected_memory()
+                        window.open_memory_folder()
+                    self.assertEqual(opened.call_args_list[-2].args, (QUrl.fromLocalFile(str(memory)),))
+                    self.assertEqual(opened.call_args_list[-1].args, (QUrl.fromLocalFile(str(memory.parent)),))
+                    with patch("qt_preview.QFileDialog.getSaveFileName", return_value=(str(root / "backup"), "")), patch(
+                        "qt_preview.QMessageBox.information"
+                    ):
+                        window.backup_selected_memory()
+                    self.assertEqual((root / "backup.json").read_bytes(), memory.read_bytes())
+                    window.show_page(2)
+                    with patch.object(window, "confirm_rpgm_memory", return_value=None), patch("qt_preview.ExportWorker") as worker:
+                        window.start_export()
+                        worker.assert_not_called()
+                    with patch.object(window, "confirm_rpgm_memory", return_value=False), patch("qt_preview.ExportWorker") as worker, patch(
+                        "qt_preview.QThread"
+                    ):
+                        window.start_export()
+                        self.assertFalse(worker.call_args.args[2])
+                        self.assertTrue(window.reuse_check.isChecked())
+                    window.export_thread = None
+                    window.reuse_check.setChecked(False)
+                    window.engine_combo.setCurrentIndex(window.engine_combo.findData("renpy"))
+                    self.assertTrue(window.reuse_check.isChecked())
+                    window.engine_combo.setCurrentIndex(window.engine_combo.findData("rpgm"))
+                    self.assertFalse(window.reuse_check.isChecked())
+                    window.open_memory_manager("rpgm")
+                    window.memory_table.selectRow(0)
+                    with patch("qt_preview.QMessageBox.warning", return_value=QMessageBox.Yes):
+                        window.delete_selected_memory()
+                    self.assertFalse(memory.exists())
+                    self.assertTrue(renpy.exists())
+                    self.assertEqual(system.read_bytes(), original)
+                    self.assertEqual(window.memory_table.rowCount(), 0)
+                finally:
+                    window.close()
+                    app.processEvents()
+
     def test_rpgm_workflow_filters_renpy_options_and_stale_exports(self) -> None:
         from translator_core.unofficial_translate import ARGOS_LOCAL, CHROME_LOCAL, GOOGLE_JSON
 
@@ -37,10 +108,36 @@ class PreviewExportTests(unittest.TestCase):
                     self.assertEqual(window.translation_provider.currentData(), ARGOS_LOCAL)
                     for provider in ("ollama", GOOGLE_JSON, CHROME_LOCAL):
                         self.assertFalse(window.translation_provider.model().item(window.translation_provider.findData(provider)).isEnabled())
-                    for widget in (window.reuse_check, window.force_language_check, window.argos_reuse_google,
-                                   window.renpy_settings, window.nav_buttons[5], window.nav_buttons[7]):
+                    self.assertFalse(window.reuse_check.isHidden())
+                    self.assertIn("RPG Maker", window.reuse_check.text())
+                    self.assertFalse(window.nav_buttons[5].isHidden())
+                    for widget in (window.force_language_check, window.argos_reuse_google,
+                                   window.renpy_settings, window.nav_buttons[7]):
                         self.assertTrue(widget.isHidden())
                     self.assertFalse(window.rpgm_overlay_check.isHidden())
+                    self.assertTrue(window.plugin_labels_check.isHidden())
+                    compatible = root / "Another MZ game"
+                    (compatible / "data").mkdir(parents=True)
+                    (compatible / "js").mkdir()
+                    (compatible / "data/System.json").write_text('{"gameTitle":"Different title"}', encoding="utf-8")
+                    (compatible / "js/plugins.js").write_text(
+                        'var $plugins = [{"name":"DSI-ActionableToolingSystem","status":true,'
+                        '"parameters":{"staminaLabel:str":"Stamina"}}];', encoding="utf-8"
+                    )
+                    window.project_input.setText(str(compatible))
+                    self.assertFalse(window.plugin_labels_check.isHidden())
+                    self.assertFalse(window.plugin_labels_details.isHidden())
+                    self.assertFalse(window.plugin_labels_check.isChecked())
+                    self.assertIn("fora do TXT", window.plugin_labels_status.text())
+                    window.plugin_labels_check.setChecked(True)
+                    self.assertIn("próxima exportação", window.plugin_labels_status.text())
+                    window.project_input.setText(str(root))
+                    self.assertTrue(window.plugin_labels_check.isHidden())
+                    self.assertTrue(window.plugin_labels_details.isHidden())
+                    self.assertFalse(window.plugin_labels_check.isChecked())
+                    window.project_input.setText(str(compatible))
+                    self.assertTrue(window.plugin_labels_check.isChecked())
+                    window.project_input.setText(str(root))
                     self.assertFalse(window.translate_button.isEnabled())
                     self.assertFalse(window.import_button.isEnabled())
 
@@ -78,7 +175,9 @@ class PreviewExportTests(unittest.TestCase):
             data.mkdir(parents=True)
             path = data / "Map001.json"
             event = {"pages": [{"list": [{"code": 401, "parameters": ["Hello \\V[1]."]}]}]}
-            path.write_text(json.dumps({"events": [None, event]}), encoding="utf-8")
+            source = json.dumps({"events": [None, event]})
+            path.write_text(source, encoding="utf-8")
+            (data / "System.json").write_text('{"gameTitle":"Example farm"}', encoding="utf-8")
             settings = QSettings(str(root / "settings.ini"), QSettings.IniFormat)
 
             def wait_for_idle(window, field):
@@ -91,7 +190,7 @@ class PreviewExportTests(unittest.TestCase):
                 app.processEvents()
                 self.assertIsNone(getattr(window, field))
 
-            with patch.dict(os.environ, {"LOCALAPPDATA": tmp}), patch("qt_preview.QSettings", return_value=settings):
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp, "INTERFACE_TRADUTORES_MEMORY_DIR": tmp}), patch("qt_preview.QSettings", return_value=settings):
                 window = MainWindow()
                 try:
                     window.project_input.setText(str(game))
@@ -99,8 +198,11 @@ class PreviewExportTests(unittest.TestCase):
                     self.assertEqual(window.translation_provider.currentData(), ARGOS_LOCAL)
                     with patch("qt_preview.QMessageBox.information"), patch("qt_preview.QMessageBox.warning") as warning, patch(
                         "qt_preview.model_ready", return_value=True
-                    ), patch("translator_core.argos_translate._make_translator", return_value=lambda lines: [line.replace("Hello", "Ola") for line in lines]):
-                        window.export_button.click()
+                    ), patch("qt_preview.QMessageBox.question", return_value=QMessageBox.Yes), patch(
+                        "translator_core.argos_translate._make_translator", return_value=lambda lines: [line.replace("Hello", "Ola") for line in lines]
+                    ):
+                        with patch.object(window, "confirm_rpgm_memory", return_value=True):
+                            window.export_button.click()
                         wait_for_idle(window, "export_thread")
                         self.assertEqual(window.translated_input.text(), "")
                         window.translate_button.click()
@@ -108,6 +210,20 @@ class PreviewExportTests(unittest.TestCase):
                         self.assertTrue(window.translated_input.text().endswith(".argos_ptbr.txt"))
                         window.import_button.click()
                         wait_for_idle(window, "import_thread")
+                        update = root / "MZ game-v0.2" / "data"
+                        update.mkdir(parents=True)
+                        (update / "Map001.json").write_text(source, encoding="utf-8")
+                        (update / "System.json").write_bytes((data / "System.json").read_bytes())
+                        window.project_input.setText(str(update.parent))
+                        with patch.object(window, "confirm_rpgm_memory", return_value=True) as confirm:
+                            window.export_button.click()
+                            confirm.assert_called_once()
+                        wait_for_idle(window, "export_thread")
+                        self.assertFalse(window.translate_button.isEnabled())
+                        self.assertEqual(window.translated_input.text(), str(window.generated_path))
+                        window.import_button.click()
+                        wait_for_idle(window, "import_thread")
+                        self.assertEqual(json.loads((update / "Map001.json").read_bytes()), json.loads(path.read_bytes()))
                         warning.assert_not_called()
                     payload = json.loads(path.read_bytes())
                     self.assertEqual(payload["events"][1]["pages"][0]["list"][0]["parameters"], ["Ola \\V[1]."])

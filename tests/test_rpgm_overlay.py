@@ -11,7 +11,8 @@ from unittest.mock import patch
 from translator_core.orchestrator import exportar, importar
 from translator_core.argos_translate import ArgosTranslateConfig, translate_renpy_argos
 from translator_core.rpgm_core import (
-    OVERLAY_PLUGIN_FILENAME, detectar_runtime_rpgm, detectar_versao_rpgm, instalar_overlay_rpgm,
+    OVERLAY_PLUGIN_FILENAME, carregar_dados_globais, carregar_placeholders, detectar_runtime_rpgm,
+    detectar_versao_rpgm, inspect_rpgm_plugin_labels, instalar_overlay_rpgm,
 )
 
 
@@ -136,6 +137,103 @@ class RpgmOverlayAndRecursiveTests(unittest.TestCase):
         self.assertEqual(actual[1]["parameters"], [["Sim", "Nao"], 1, 0])
         self.assertEqual(actual[2]["parameters"], [0, "Sim"])
         self.assertEqual(actual[3:], commands[3:])
+
+    def test_plugin_labels_only_change_display_fields_and_require_backup(self) -> None:
+        project = self.root / "unrelated-game"
+        data_dir, js = project / "data", project / "js"
+        data_dir.mkdir(parents=True)
+        js.mkdir()
+        system = {"gameTitle": "New farm game", "terms": {"commands": [None, "Save"],
+                  "messages": {"possession": "Possession %1"}}, "switches": ["Keep me"], "startMapId": 22}
+        system_path = data_dir / "System.json"
+        system_path.write_text(json.dumps(system), encoding="utf-8")
+        config = js / "plugins.js"
+        rows = [
+            {"name": "DSI-WorldCore", "status": True, "parameters": {
+                "monthConfigs:arr_struct": json.dumps([json.dumps({"monthName:str": "Autumn"})]),
+                "weatherConfigs:arr_struct": json.dumps([json.dumps({"weatherId:str": "breeze", "weatherName:str": "Autumn breeze"})]),
+            }},
+            {"name": "DSI-WorldCore-SimpleTimeHudAddon", "status": True, "parameters": {
+                "extraInfo:note": json.dumps("Year %year (%weekday)\n\\c[1]Weather:\\c[0] %weather %weatherIcon")}},
+            {"name": "VisuMZ_1_ItemsEquipsCore", "status": True, "parameters": {
+                "StatusWindow:struct": json.dumps({"LabelSpeed:str": "Speed", "DrawItemData:func": "JS logic"}),
+                "Categories:struct": '{"id":"Category: Raw"}'}},
+            {"name": "WD_FactionsTraits_Premium", "status": True, "parameters": {"ButtonName": "Relationships", "ID": "Keep"}},
+            {"name": "CGMZ_MenuCommandWindow", "status": True, "parameters": {"Commands": json.dumps([
+                json.dumps({"Command Name": "Quests", "Command Symbol": "Quests", "JS Command": "openQuests()"})
+            ])}},
+            {"name": "Unknown", "status": True, "parameters": {"LabelSpeed:str": "Never translate"}},
+            {"name": "VisuMZ_3_MessageLog", "status": True, "parameters": {"MainMenu:struct": '{"Name:str":42}'}},
+            {"name": "CGMZ_QuestSystem", "status": False, "parameters": {"Quest Tracker Text": "Inactive quest"}},
+        ]
+        original = "// header\nvar $plugins =\n" + json.dumps(rows) + ";\n"
+        config.write_text(original, encoding="utf-8", newline="")
+        coverage = inspect_rpgm_plugin_labels(project)
+        self.assertIn("CGMZ_MenuCommandWindow", coverage.supported)
+        self.assertEqual(coverage.skipped, ("Unknown", "VisuMZ_3_MessageLog"))
+        ws = self.workspace / "rpgm"
+        txt = ws / "rpgm_translations.txt"
+        result = exportar("rpgm", project, self.workspace, rpgm_safe_only=True)
+        self.assertTrue(result.success)
+        self.assertIn("TXT sem textos de plugins", result.message)
+        self.assertNotIn("Relationships", txt.read_text(encoding="utf-8"))
+        result = exportar("rpgm", project, self.workspace, rpgm_safe_only=True, rpgm_plugin_labels=True)
+        self.assertTrue(result.success, result.message)
+        self.assertIn("rótulo(s)", result.message)
+        self.assertTrue(any("2 plugin(s)" in warning for warning in result.warnings))
+        src = txt.read_text(encoding="utf-8")
+        for skipped in ("JS logic", "Category: Raw", "Never translate", "Keep me", "Inactive quest"):
+            self.assertNotIn(skipped, src)
+        key = next(key for key, name in json.loads((ws / "rpgm_mapa_arquivos.json").read_bytes()).items()
+                   if name == "js/plugins.js")
+        texts = carregar_dados_globais(txt)
+        tags = carregar_placeholders(ws / "rpgm_placeholders.txt")[key]
+        hud = next(i for i, row in enumerate(texts[key]) if row.startswith("Year"))
+        self.assertEqual(tags[hud], ["%year", "%weekday", "\n", "\\c[1]", "\\c[0]", "%weather", "%weatherIcon"])
+        translated = ws / "translated.txt"
+        output = src.replace("Possession", "Posse").replace("Save", "Salvar").replace("Year", "Ano") \
+            .replace("Weather:", "Clima:").replace("Autumn breeze", "Brisa de outono").replace("Speed", "Velocidade") \
+            .replace("Relationships", "Relacoes").replace("Quests", "Missoes")
+        translated.write_text(output.replace("Ano [PLACEHOLDER_0]", "Ano %month [PLACEHOLDER_0]"), encoding="utf-8")
+        self.assertFalse(importar("rpgm", project, self.workspace, translated, criar_backup=False).success)
+        self.assertEqual(json.loads(system_path.read_bytes()), system)
+        self.assertEqual(config.read_text(encoding="utf-8"), original)
+        translated.write_text(output, encoding="utf-8")
+        result = importar("rpgm", project, self.workspace, translated, criar_backup=False)
+        self.assertTrue(result.success, result.message)
+        backup, = (ws / "backups").glob("*/js/plugins.js")
+        self.assertEqual(backup.read_text(encoding="utf-8"), original)
+        system["terms"] = {"commands": [None, "Salvar"], "messages": {"possession": "Posse %1"}}
+        self.assertEqual(json.loads(system_path.read_bytes()), system)
+        saved = config.read_text(encoding="utf-8")
+        saved_rows, _ = json.JSONDecoder().raw_decode(saved[saved.index("["):])
+        world = saved_rows[0]["parameters"]
+        self.assertEqual(world["monthConfigs:arr_struct"], rows[0]["parameters"]["monthConfigs:arr_struct"])
+        weather = json.loads(json.loads(world["weatherConfigs:arr_struct"])[0])
+        self.assertEqual(weather, {"weatherId:str": "breeze", "weatherName:str": "Brisa de outono"})
+        self.assertEqual(json.loads(saved_rows[1]["parameters"]["extraInfo:note"]),
+                         "Ano %year (%weekday)\n\\c[1]Clima:\\c[0] %weather %weatherIcon")
+        self.assertEqual(json.loads(saved_rows[2]["parameters"]["StatusWindow:struct"]),
+                         {"LabelSpeed:str": "Velocidade", "DrawItemData:func": "JS logic"})
+        command, = json.loads(saved_rows[4]["parameters"]["Commands"])
+        self.assertEqual(json.loads(command),
+                         {"Command Name": "Missoes", "Command Symbol": "Quests", "JS Command": "openQuests()"})
+        self.assertEqual(saved_rows[-3:], rows[-3:])
+
+    def test_unrecognized_plugin_config_does_not_block_system_export(self) -> None:
+        project = self.root / "game"
+        data, js = project / "data", project / "js"
+        data.mkdir(parents=True)
+        js.mkdir()
+        config = js / "plugins.js"
+        original = 'var $plugins = []; console.log("extra");'
+        config.write_text(original, encoding="utf-8")
+        (data / "System.json").write_text('{"terms":{"commands":["Save"]}}', encoding="utf-8")
+        self.assertTrue(inspect_rpgm_plugin_labels(project).warning)
+        result = exportar("rpgm", project, self.workspace, rpgm_safe_only=True, rpgm_plugin_labels=True)
+        self.assertTrue(result.success, result.message)
+        self.assertTrue(result.warnings)
+        self.assertEqual(config.read_text(encoding="utf-8"), original)
 
     def test_rpgm_recursive_generic_extraction_for_plugin_json(self) -> None:
         project = self.root / "rpgm_plugin_recursive"

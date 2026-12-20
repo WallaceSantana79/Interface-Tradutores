@@ -286,6 +286,8 @@ Em **Projeto → Diagnóstico Ren'Py**, use **Executar Lint** para verificar os 
 
 Na tela Importar, a opção **Aplicar force_language.rpy após importar** é opcional e desativada por padrão. Quando marcada, o app usa o arquivo configurado e pede confirmação antes de substituir um arquivo existente.
 
+Se o jogo troca de idioma ao clicar num seletor próprio, `force_language.rpy` não impede essa troca. Com a tradução já aplicada e o jogo fechado, use **Importar → Adicionar idioma aos menus do jogo**. O app mostra os seletores compatíveis antes de gravar, preserva as opções existentes e cria um backup restaurável em **Backups Ren'Py**. Só são alterados menus simples com botões `Language(...)` em arquivos `.rpy` acessíveis. Seletores dinâmicos, ações personalizadas e jogos que só têm `.rpyc` não recebem alterações automáticas.
+
 Na exportação Ren'Py, arquivos de tradução como `common.rpy`, `options.rpy` e `screens.rpy` também são processados. Tags e placeholders técnicos, por exemplo `{#weekday}`, são protegidos e restaurados na importação para preservar o funcionamento do jogo.
 
 Observação de segurança:

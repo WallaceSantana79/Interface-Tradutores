@@ -8,6 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
     from PySide6.QtCore import QEventLoop, QSettings, QTimer
+    from PySide6.QtGui import QTextCursor
     from PySide6.QtWidgets import QApplication, QMessageBox
     from qt_preview import MainWindow, PAGE_IMPORT, PAGE_PROJECT, PAGE_REVIEW
     from renpy_review_page import review_pattern, substitute
@@ -119,6 +120,71 @@ class ReviewPageTests(unittest.TestCase):
         self.assertEqual(self.page.selected_row, 0)
         self.assertTrue(self.page.save())
         self.assertIn("Revisão anterior.", path.read_text(encoding="utf-8"))
+
+    def test_edit_keeps_selected_result_when_translation_stops_matching_search(self):
+        project, path = self.game("Search")
+        path.write_text(
+            'translate portuguese first:\n    # e "First."\n    e "Alvo um."\n'
+            'translate portuguese second:\n    # e "Second."\n    e "Alvo dois."\n', encoding="utf-8",
+        )
+        page = self.page
+        page.show_document(load_game(project, "portuguese"))
+        page.search.setText("Alvo")
+        page.update_filter()
+        page.translation.setPlainText("Corrigindo")
+        page.refresh_issues()
+        self.assertEqual(page.selected_row, 0)
+        self.assertEqual(page.translation.toPlainText(), "Corrigindo")
+        self.assertIn("fala em edição", page.count.text())
+        self.assertEqual(page.proxy.rowCount(), 2)
+        page.translation.moveCursor(QTextCursor.End)
+        page.translation.insertPlainText(" a fala")
+        page.focus_row(1)
+        self.app.processEvents()
+        self.assertEqual(page.proxy.rowCount(), 1)
+        self.assertEqual(page.selected_row, 1)
+        self.assertEqual(page.model.drafts, {0: "Corrigindo a fala"})
+        self.assertTrue(page.save())
+        self.assertIn("Corrigindo a fala", path.read_text(encoding="utf-8"))
+
+    def test_edit_keeps_resolved_warning_until_saved_or_filter_changes(self):
+        project, _ = self.game("Warnings")
+        ws, txt = self.export(project)
+        page = self.page
+        page.show_document(load_txt(project, "portuguese", ws, txt), warnings_only=True)
+        self.assertIn(0, page.model.alerts)
+        page.translation.setPlainText("Tradução corrigida e revisada.")
+        # Run the same refresh triggered by the validation debounce timer.
+        page.refresh_issues()
+        self.assertNotIn(0, page.model.alerts)
+        self.assertEqual(page.selected_row, 0)
+        self.assertEqual(page.proxy.rowCount(), 1)
+        self.assertIn("fala em edição", page.count.text())
+        self.assertTrue(page.save())
+        self.assertEqual(page.proxy.rowCount(), 0)
+        self.assertFalse(page.model.drafts)
+        self.assertIn("Tradução corrigida e revisada.", txt.read_text(encoding="utf-8-sig"))
+
+    def test_rpgm_edit_preserves_selected_row_when_last_warning_is_resolved(self):
+        from translator_core import rpgm_editor
+
+        project = self.root / "RPG Maker"
+        data = project / "data"
+        data.mkdir(parents=True)
+        (data / "Items.json").write_bytes(b'[null,{"name":"Potion","description":"Gives \\\\V[1] HP."}]')
+        ws = self.window.rpgm_review_workspace()
+        self.assertTrue(exportar("rpgm", project, ws.parent, rpgm_safe_only=True).success)
+        txt = ws / "translation.txt"
+        txt.write_bytes((ws / "rpgm_translations.txt").read_bytes().replace(b"[PLACEHOLDER_0]", b""))
+        page = self.window.rpgm_review_page
+        page.show_document(rpgm_editor.load_txt(project, "", ws, txt), warnings_only=True)
+        self.assertEqual(page.selected_row, 1)
+        page.translation.setPlainText("Recupera [PLACEHOLDER_0] PV.")
+        page.refresh_issues()
+        self.assertEqual(page.selected_row, 1)
+        self.assertNotIn(1, page.model.alerts)
+        self.assertTrue(page.save())
+        self.assertEqual(page.proxy.rowCount(), 0)
 
     def test_neighbor_dialogue_context_is_independent_of_search_filter(self):
         project, path = self.game("Context")

@@ -954,6 +954,37 @@ class PreviewExportTests(unittest.TestCase):
                     window.close()
                     app.processEvents()
 
+    def test_renpy_language_menu_previews_before_applying(self) -> None:
+        from test_renpy_language_menu import _MENU
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            root = Path(tmp)
+            project = root / "game-folder"
+            game = project / "game"
+            (game / "tl/portuguese").mkdir(parents=True)
+            (game / "tl/portuguese/lines.rpy").touch()
+            source = game / "screens.rpy"
+            source.write_text(_MENU, encoding="utf-8")
+            settings = QSettings(str(root / "settings.ini"), QSettings.IniFormat)
+            with patch("qt_preview.QSettings", return_value=settings), patch("qt_preview.preview_workspace_root", return_value=root / "work"):
+                window = MainWindow()
+                try:
+                    window.project_input.setText(str(project))
+                    with patch("qt_preview.QMessageBox.question", return_value=QMessageBox.No) as preview:
+                        window.renpy_language_menu_button.click()
+                        self.assertIn("welcome, preferences", preview.call_args.args[2])
+                    self.assertEqual(source.read_text(encoding="utf-8"), _MENU)
+                    with patch("qt_preview.QMessageBox.question", return_value=QMessageBox.Yes), patch("qt_preview.QMessageBox.information") as message:
+                        window.renpy_language_menu_button.click()
+                        self.assertIn("Backup", message.call_args.args[2])
+                    self.assertIn('Language("portuguese"), Return(True)', source.read_text(encoding="utf-8"))
+                    window.engine_combo.setCurrentIndex(window.engine_combo.findData("rpgm"))
+                    self.assertTrue(window.renpy_language_menu_button.isHidden())
+                finally:
+                    window.close()
+                    app.processEvents()
+
     def test_import_preferences_persist_between_windows(self) -> None:
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:

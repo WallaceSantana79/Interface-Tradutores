@@ -112,9 +112,15 @@ class ReviewFilter(QSortFilterProxyModel):
         self.pattern = QRegularExpression()
         self.filename = ""
         self.warnings_only = False
+        self.editing_row: int | None = None
 
     def filterAcceptsRow(self, index, parent):
+        return index == self.editing_row or self.matches_filters(index)
+
+    def matches_filters(self, index):
         model = self.sourceModel()
+        if model.doc is None:
+            return False
         row = model.doc.rows[index]
         return ((not self.filename or row.file == self.filename)
                 and (not self.warnings_only or index in model.alerts)
@@ -191,6 +197,8 @@ class ReviewPage(QWidget):
         self.seen = set()
         self.selected_row = None
         self.loading_editor = False
+        self.filter_state = None
+        self.filtering = False
         self.model = ReviewRows(self)
         self.proxy = ReviewFilter(self)
         self.proxy.setSourceModel(self.model)
@@ -393,6 +401,8 @@ class ReviewPage(QWidget):
         if args == self.request and not force:
             return
         self.request = args
+        self.issue_timer.stop()
+        self.proxy.editing_row = None
         self.model.reset_document(None)
         self.selected_row = None
         self.selection_changed(QModelIndex())
@@ -454,6 +464,8 @@ class ReviewPage(QWidget):
         return self.window.rpgm_review_workspace() if self.rpgm else self.window.review_workspace()
 
     def show_document(self, doc, issues=None, *, focus=None, warnings_only=False, extra=()):
+        self.issue_timer.stop()
+        self.proxy.editing_row = None
         old = self.model.doc
         if old is None or (old.project, old.language, old.txt) != (doc.project, doc.language, doc.txt):
             self.memory.setChecked(False)
@@ -483,9 +495,15 @@ class ReviewPage(QWidget):
             self.table.setCurrentIndex(self.proxy.index(0, 0))
 
     def update_filter(self):
+        self.filtering = True
         modern = hasattr(self.proxy, "endFilterChange")
         if modern:
             self.proxy.beginFilterChange()
+        state = (self.search.text(), self.regex.isChecked(), self.case.isChecked(), self.whole.isChecked(),
+                 self.files.currentData() or "", self.only_warnings.isChecked())
+        if self.filter_state != state:
+            self.proxy.editing_row = None
+            self.filter_state = state
         self.whole.setEnabled(not self.regex.isChecked())
         self.proxy.pattern = review_pattern(self.search.text(), self.regex.isChecked(), self.case.isChecked(), self.whole.isChecked())
         valid = self.proxy.pattern.isValid()
@@ -494,17 +512,29 @@ class ReviewPage(QWidget):
         self.search.setToolTip("" if valid else self.proxy.pattern.errorString())
         self.proxy.filename = self.files.currentData() or ""
         self.proxy.warnings_only = self.only_warnings.isChecked()
-        if modern:
-            self.proxy.endFilterChange(QSortFilterProxyModel.Direction.Rows)
-        else:
-            self.proxy.invalidateFilter()
-        self.count.setText(f"{self.proxy.rowCount()} resultado(s)")
+        try:
+            if modern:
+                self.proxy.endFilterChange(QSortFilterProxyModel.Direction.Rows)
+            else:
+                self.proxy.invalidateFilter()
+            pinned = self.proxy.editing_row
+            outside_filter = pinned is not None and not self.proxy.matches_filters(pinned)
+            count = self.proxy.rowCount() - int(outside_filter)
+            self.count.setText(f"{count} resultado(s)" + (" + fala em edição" if outside_filter else ""))
+        finally:
+            self.filtering = False
 
     def selection_changed(self, current, *_):
         self.loading_editor = True
         try:
             original = self.proxy.mapToSource(current)
-            self.selected_row = original.row() if original.isValid() else None
+            selected = original.row() if original.isValid() else None
+            if self.filtering and selected == self.selected_row:
+                return
+            self.selected_row = selected
+            if self.proxy.editing_row is not None and self.proxy.editing_row != self.selected_row:
+                self.proxy.editing_row = None
+                QTimer.singleShot(0, self.update_filter)
             row = self.model.doc.rows[self.selected_row] if self.selected_row is not None else None
             self.original.setPlainText(row.source or ("Original indisponível." if self.rpgm else "") if row else "")
             self.translation.setPlainText(self.model.text(self.selected_row) if row else "")
@@ -535,6 +565,7 @@ class ReviewPage(QWidget):
 
     def stage_editor(self):
         if not self.loading_editor and self.selected_row is not None and not self.translation.isReadOnly():
+            self.proxy.editing_row = self.selected_row
             self.model.stage({self.selected_row: self.translation.toPlainText()})
             self.save_button.setEnabled(bool(self.model.drafts))
             self.issue_timer.start()
@@ -638,8 +669,11 @@ class ReviewPage(QWidget):
         self.update_filter()
         if self.model.doc is None or not self.search.text() or not self.proxy.pattern.isValid():
             return
-        numbers = ([self.proxy.mapToSource(self.proxy.index(i, 0)).row() for i in range(self.proxy.rowCount())]
-                   if all_visible else [self.selected_row])
+        if all_visible:
+            numbers = [self.proxy.mapToSource(self.proxy.index(i, 0)).row() for i in range(self.proxy.rowCount())]
+            numbers = [index for index in numbers if self.proxy.matches_filters(index)]
+        else:
+            numbers = [self.selected_row]
         changes = {}
         previews = []
         for index in numbers:
@@ -671,6 +705,8 @@ class ReviewPage(QWidget):
             dialog.setDefaultButton(QMessageBox.No)
             if dialog.exec() != QMessageBox.Yes:
                 return
+        if self.selected_row in changes:
+            self.proxy.editing_row = self.selected_row
         self.model.stage(changes)
         self.selection_changed(self.table.currentIndex())
         self.save_button.setEnabled(True)
@@ -731,6 +767,7 @@ class ReviewPage(QWidget):
             return self.save()
         if answer == QMessageBox.Discard:
             self.model.drafts.clear()
+            self.proxy.editing_row = None
             self.selection_changed(self.table.currentIndex())
             self.refresh_issues()
             self.save_button.setEnabled(False)

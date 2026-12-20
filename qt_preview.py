@@ -86,6 +86,7 @@ from translator_core.unity_core import detectar_tabelas_idioma_unity, set_unity_
 from translator_core.renpy_core import expected_new_counts_from_plan
 from translator_core.renpy_review import list_backups, list_history, record_history, restore_backup
 from translator_core.renpy_editor import ReviewIssue, load_txt, review_helper_state
+from translator_core.renpy_language_menu import apply_menu_patches, find_menu_patches
 from translator_core.renpy_diagnostics import console_state, lint_invocation, lint_reports_folder, set_console
 from renpy_review_page import ReviewPage, choose_issue
 from translator_core.renpy_mods import MODS, RenpyMod, mod_state, renpy_game_folder, set_mod_enabled
@@ -1638,6 +1639,10 @@ class MainWindow(QMainWindow):
         self.force_language_check.setChecked(self.settings.value("import/apply_force_language", False, type=bool))
         self.force_language_check.toggled.connect(lambda checked: self.settings.setValue("import/apply_force_language", checked))
         layout.addWidget(self.force_language_check)
+        self.renpy_language_menu_button = QPushButton("Adicionar idioma aos menus do jogo")
+        self.renpy_language_menu_button.setToolTip("Procura seletores Ren'Py compatíveis e mostra o que será alterado antes de gravar.")
+        self.renpy_language_menu_button.clicked.connect(self.patch_renpy_language_menus)
+        layout.addWidget(self.renpy_language_menu_button, alignment=Qt.AlignLeft)
         self.rpgm_overlay_check = QCheckBox("Instalar overlay de diálogo RPG Maker")
         self.rpgm_overlay_check.setToolTip("Opcional: adiciona um plugin ao jogo. A tradução funciona sem ele.")
         layout.addWidget(self.rpgm_overlay_check)
@@ -2302,11 +2307,38 @@ class MainWindow(QMainWindow):
     def review_operations_busy(self) -> bool:
         return any((self.export_thread, self.import_thread, self.translation_thread, self.lint_process))
 
+    def patch_renpy_language_menus(self) -> None:
+        if self.review_operations_busy() or self.review_page.thread is not None:
+            QMessageBox.warning(self, "Menus de idioma", "Aguarde a operação atual terminar.")
+            return
+        project = self.renpy_project()
+        if project is None or not self.review_page.confirm_leave():
+            return
+        project = project.resolve()
+        language = self.language_input.text().strip()
+        title = "Menus de idioma Ren'Py"
+        try:
+            patches = find_menu_patches(project, language)
+            if not patches:
+                QMessageBox.information(self, title, "Nenhum menu compatível para alterar. O idioma pode já estar disponível, "
+                                        "ou o jogo usa um seletor personalizado ou sem arquivos .rpy.")
+                return
+            preview = "\n".join(f"{patch.path.relative_to(project)}: {', '.join(patch.screens)}" for patch in patches)
+            if QMessageBox.question(self, title, f"Feche o jogo antes de continuar.\n\nAdicionar o idioma {language} nestes menus?\n\n"
+                                    + preview + "\n\nOs outros idiomas serão mantidos. Um backup será criado.",
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            backup = apply_menu_patches(project, self.review_workspace(), patches)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, title, str(exc))
+            return
+        QMessageBox.information(self, title, f"Idioma adicionado. Reabra o jogo e selecione a nova opção.\n\nBackup: {backup}")
+
     def refresh_engine_workflow(self) -> None:
         engine = self.engine_combo.currentData()
         renpy = engine == "renpy"
         for widget in (self.nav_buttons[PAGE_REVIEW],
-                       self.force_language_check, self.argos_reuse_google, self.renpy_settings,
+                       self.force_language_check, self.renpy_language_menu_button, self.argos_reuse_google, self.renpy_settings,
                        self.memory_count_card, self.phrase_count_card):
             widget.setVisible(renpy)
         self.reuse_check.setVisible(engine in ("renpy", "rpgm"))

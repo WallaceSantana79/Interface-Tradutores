@@ -9,14 +9,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 try:
     from PySide6.QtCore import QEventLoop, QSettings, QTimer
     from PySide6.QtGui import QTextCursor
-    from PySide6.QtWidgets import QApplication, QMessageBox
+    from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QListView, QMessageBox, QPushButton
     from qt_preview import MainWindow, PAGE_IMPORT, PAGE_PROJECT, PAGE_REVIEW
-    from renpy_review_page import review_pattern, substitute
+    from renpy_review_page import choose_issue, review_pattern, substitute
 except ImportError:
     QApplication = None
 
 from translator_core.orchestrator import exportar
-from translator_core.renpy_editor import load_game, load_txt
+from translator_core.renpy_editor import ReviewIssue, load_game, load_txt
 
 
 @unittest.skipIf(QApplication is None, "PySide6 não instalado")
@@ -177,14 +177,54 @@ class ReviewPageTests(unittest.TestCase):
         txt = ws / "translation.txt"
         txt.write_bytes((ws / "rpgm_translations.txt").read_bytes().replace(b"[PLACEHOLDER_0]", b""))
         page = self.window.rpgm_review_page
-        page.show_document(rpgm_editor.load_txt(project, "", ws, txt), warnings_only=True)
+        page.show_document(rpgm_editor.load_txt(project, "", ws, txt), blocking_only=True)
         self.assertEqual(page.selected_row, 1)
         page.translation.setPlainText("Recupera [PLACEHOLDER_0] PV.")
         page.refresh_issues()
         self.assertEqual(page.selected_row, 1)
         self.assertNotIn(1, page.model.alerts)
+        self.assertNotIn(1, page.model.blockers)
+        self.assertIn("fala em edição", page.count.text())
         self.assertTrue(page.save())
         self.assertEqual(page.proxy.rowCount(), 0)
+        self.assertTrue(page.only_blocking.isChecked())
+
+    def test_blocking_filter_separates_warnings_and_keeps_file_level_blockers(self):
+        project, path = self.game("Mixed")
+        path.write_text(
+            'translate portuguese first:\n    # e "First."\n    e "Aviso."\n'
+            'translate portuguese second:\n    # e "Second."\n    e "Bloqueio."\n', encoding="utf-8",
+        )
+        doc = load_game(project, "portuguese")
+        filename = doc.rows[0].file
+        warning = ReviewIssue(filename, "Normal", row=0)
+        blocker = ReviewIssue(filename, "Impedimento", row=1, blocking=True)
+        structural = ReviewIssue(filename, "Estrutura", blocking=True)
+        page = self.page
+        page.show_document(doc, [warning, blocker, structural], warnings_only=True)
+        self.assertEqual(page.proxy.rowCount(), 2)
+        page.only_blocking.setChecked(True)
+        self.assertFalse(page.only_warnings.isChecked())
+        self.assertEqual(page.proxy.rowCount(), 1)
+        self.assertEqual(page.proxy.mapToSource(page.proxy.index(0, 0)).row(), 1)
+        self.assertEqual(page.issue_model.items, [blocker, structural])
+        page.only_warnings.setChecked(True)
+        self.assertFalse(page.only_blocking.isChecked())
+        self.assertEqual(page.proxy.rowCount(), 2)
+        self.assertEqual(page.issue_model.items, [warning, blocker, structural])
+
+        def inspect_dialog(dialog):
+            table = dialog.findChild(QListView)
+            checkbox = dialog.findChild(QCheckBox)
+            checkbox.setChecked(True)
+            self.assertEqual(table.model().items, [blocker, structural])
+            buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
+            self.assertFalse(buttons["Aceitar avisos e importar"].isEnabled())
+            buttons["Revisar ocorrência"].click()
+            return QDialog.Accepted
+
+        with patch("renpy_review_page.QDialog.exec", new=inspect_dialog):
+            self.assertIs(choose_issue(self.window, doc, [warning, blocker, structural], set()), blocker)
 
     def test_neighbor_dialogue_context_is_independent_of_search_filter(self):
         project, path = self.game("Context")

@@ -59,6 +59,7 @@ class PreviewExportTests(unittest.TestCase):
                         worker.assert_not_called()
                     page = window.rpgm_review_page
                     self.assertEqual(window.stack.currentIndex(), PAGE_RPGM_REVIEW)
+                    self.assertTrue(page.only_blocking.isChecked())
                     self.assertIn("Mapa 5", page.location.text())
                     self.assertIn("V[1]", page.issues[0].reason)
                     self.assertEqual(page.context_fields[0][2].toPlainText(), "Before.")

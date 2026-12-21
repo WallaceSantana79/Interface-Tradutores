@@ -2614,7 +2614,7 @@ class MainWindow(QMainWindow):
         if choice is True:
             return not any(issue.blocking for issue in issues)
         if choice is not None and self.show_page(PAGE_RPGM_REVIEW, load_review=False):
-            self.rpgm_review_page.show_document(doc, issues, focus=choice, warnings_only=True)
+            self.rpgm_review_page.show_document(doc, issues, focus=choice, warnings_only=True, blocking_only=choice.blocking)
         return False
 
     def confirm_renpy_review(self, project: str, translated: str, file_warnings=()) -> bool:
@@ -2635,9 +2635,12 @@ class MainWindow(QMainWindow):
         if pending:
             choice = choose_issue(self, doc, pending, seen)
             if choice is True:
+                if any(issue.blocking for issue in pending):
+                    return False
                 seen.update(issue.identity for issue in pending if not issue.blocking)
             elif choice is not None and self.show_page(PAGE_REVIEW, load_review=False):
-                self.review_page.show_document(doc, issues, focus=choice, warnings_only=True, extra=file_issues)
+                self.review_page.show_document(doc, issues, focus=choice, warnings_only=True,
+                                               blocking_only=choice.blocking, extra=file_issues)
                 return False
             else:
                 return False

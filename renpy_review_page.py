@@ -59,12 +59,14 @@ class ReviewRows(QAbstractTableModel):
         self.doc: ReviewDocument | None = None
         self.drafts: dict[int, str] = {}
         self.alerts: set[int] = set()
+        self.blockers: set[int] = set()
 
     def reset_document(self, doc):
         self.beginResetModel()
         self.doc = doc
         self.drafts = {}
         self.alerts = set()
+        self.blockers = set()
         self.endResetModel()
 
     def rowCount(self, parent=QModelIndex()):
@@ -112,6 +114,7 @@ class ReviewFilter(QSortFilterProxyModel):
         self.pattern = QRegularExpression()
         self.filename = ""
         self.warnings_only = False
+        self.blocking_only = False
         self.editing_row: int | None = None
 
     def filterAcceptsRow(self, index, parent):
@@ -123,7 +126,7 @@ class ReviewFilter(QSortFilterProxyModel):
             return False
         row = model.doc.rows[index]
         return ((not self.filename or row.file == self.filename)
-                and (not self.warnings_only or index in model.alerts)
+                and (index in model.blockers if self.blocking_only else not self.warnings_only or index in model.alerts)
                 and self.pattern.isValid()
                 and (not self.pattern.pattern() or any(self.pattern.match(value).hasMatch()
                      for value in (row.file, row.source, model.text(index), getattr(row, "location", "")))))
@@ -267,8 +270,12 @@ class ReviewPage(QWidget):
         self.files.currentIndexChanged.connect(self.update_filter)
         filters.addWidget(self.files, 1)
         self.only_warnings = QCheckBox("Só com avisos")
-        self.only_warnings.toggled.connect(self.update_filter)
+        self.only_warnings.toggled.connect(lambda checked: self.issue_filter_changed(self.only_blocking, checked))
         filters.addWidget(self.only_warnings)
+        self.only_blocking = QCheckBox("Só com bloqueios")
+        self.only_blocking.setToolTip("Mostra ocorrências que precisam ser corrigidas antes de importar.")
+        self.only_blocking.toggled.connect(lambda checked: self.issue_filter_changed(self.only_warnings, checked))
+        filters.addWidget(self.only_blocking)
         self.count = QLabel()
         filters.addWidget(self.count)
         layout.addLayout(filters)
@@ -336,7 +343,7 @@ class ReviewPage(QWidget):
         self.issue_list = QListView()
         self.issue_list.setModel(self.issue_model)
         self.issue_list.setWordWrap(True)
-        self.issue_list.clicked.connect(lambda index: self.focus_issue(self.issues[index.row()], False))
+        self.issue_list.clicked.connect(lambda index: self.focus_issue(self.issue_model.items[index.row()], False))
         side.addWidget(self.issue_list)
         if not rpgm:
             self.button(side, "Marcar como visto", self.mark_one)
@@ -463,7 +470,7 @@ class ReviewPage(QWidget):
     def workspace(self):
         return self.window.rpgm_review_workspace() if self.rpgm else self.window.review_workspace()
 
-    def show_document(self, doc, issues=None, *, focus=None, warnings_only=False, extra=()):
+    def show_document(self, doc, issues=None, *, focus=None, warnings_only=False, blocking_only=False, extra=()):
         self.issue_timer.stop()
         self.proxy.editing_row = None
         old = self.model.doc
@@ -485,7 +492,7 @@ class ReviewPage(QWidget):
         for file in sorted({row.file for row in doc.rows}, key=str.casefold):
             self.files.addItem(file, file)
         self.files.blockSignals(False)
-        self.only_warnings.setChecked(warnings_only)
+        self.set_issue_filters(warnings_only, blocking_only)
         self.status.setText(f"{doc.project.name} · {doc.language} · {doc.txt if doc.txt else 'Alterações nos arquivos do jogo'}")
         self.refresh_issues()
         self.refresh_helper()
@@ -494,13 +501,28 @@ class ReviewPage(QWidget):
         elif self.proxy.rowCount():
             self.table.setCurrentIndex(self.proxy.index(0, 0))
 
+    def set_issue_filters(self, warnings_only, blocking_only):
+        for checkbox, enabled in ((self.only_warnings, warnings_only and not blocking_only),
+                                  (self.only_blocking, blocking_only)):
+            previous = checkbox.blockSignals(True)
+            checkbox.setChecked(enabled)
+            checkbox.blockSignals(previous)
+
+    def issue_filter_changed(self, other, checked):
+        if checked:
+            previous = other.blockSignals(True)
+            other.setChecked(False)
+            other.blockSignals(previous)
+        self.update_filter()
+        self.refresh_issue_list()
+
     def update_filter(self):
         self.filtering = True
         modern = hasattr(self.proxy, "endFilterChange")
         if modern:
             self.proxy.beginFilterChange()
         state = (self.search.text(), self.regex.isChecked(), self.case.isChecked(), self.whole.isChecked(),
-                 self.files.currentData() or "", self.only_warnings.isChecked())
+                 self.files.currentData() or "", self.only_warnings.isChecked(), self.only_blocking.isChecked())
         if self.filter_state != state:
             self.proxy.editing_row = None
             self.filter_state = state
@@ -512,6 +534,7 @@ class ReviewPage(QWidget):
         self.search.setToolTip("" if valid else self.proxy.pattern.errorString())
         self.proxy.filename = self.files.currentData() or ""
         self.proxy.warnings_only = self.only_warnings.isChecked()
+        self.proxy.blocking_only = self.only_blocking.isChecked()
         try:
             if modern:
                 self.proxy.endFilterChange(QSortFilterProxyModel.Direction.Rows)
@@ -575,23 +598,30 @@ class ReviewPage(QWidget):
         if doc is None:
             return
         self.seen = self.window.review_seen_for(doc) if doc.txt and not self.rpgm else set()
-        previous = self.issue_list.currentIndex().row()
         drafts = self.model.drafts
         self.issues = [*self.session_issues, *(issue for issue in self.saved_issues if issue.row not in drafts)]
         for index, text in drafts.items():
             validator = rpgm_editor.row_issues if self.rpgm else row_issues
             self.issues.extend(validator(doc.rows[index], index, text))
         self.model.alerts = {issue.row for issue in self.issues if issue.row is not None}
-        self.issue_model.refresh(self.issues, doc, self.seen)
-        if 0 <= previous < len(self.issues):
-            self.issue_list.setCurrentIndex(self.issue_model.index(previous, 0))
+        self.model.blockers = {issue.row for issue in self.issues if issue.blocking and issue.row is not None}
+        self.refresh_issue_list()
         self.table.viewport().update()
         self.update_filter()
 
+    def refresh_issue_list(self):
+        previous = self.issue_list.currentIndex()
+        selected = self.issue_model.items[previous.row()] if previous.isValid() else None
+        items = [issue for issue in self.issues if issue.blocking] if self.only_blocking.isChecked() else self.issues
+        self.issue_model.refresh(items, self.model.doc, self.seen)
+        if selected is not None and selected in items:
+            self.issue_list.setCurrentIndex(self.issue_model.index(items.index(selected), 0))
+
     def mark_one(self):
         index = self.issue_list.currentIndex().row()
-        if 0 <= index < len(self.issues) and not self.issues[index].blocking and self.model.doc.txt:
-            self.seen.add(self.issues[index].identity)
+        items = self.issue_model.items
+        if 0 <= index < len(items) and not items[index].blocking and self.model.doc.txt:
+            self.seen.add(items[index].identity)
             self.refresh_issues()
 
     def mark_all(self):
@@ -612,16 +642,17 @@ class ReviewPage(QWidget):
                 self.files.setCurrentIndex(0)
                 self.update_filter()
             self.focus_row(issue.row, ask=True)
-        if issue in self.issues:
-            self.issue_list.setCurrentIndex(self.issue_model.index(self.issues.index(issue), 0))
+        if issue in self.issue_model.items:
+            self.issue_list.setCurrentIndex(self.issue_model.index(self.issue_model.items.index(issue), 0))
 
     def focus_row(self, pos, ask=False):
         index = self.proxy.mapFromSource(self.model.index(pos, 0))
         if not index.isValid() and ask and QMessageBox.question(self, "Fala oculta", "Limpar filtros para mostrar esta fala?") == QMessageBox.Yes:
             self.search.clear()
             self.files.setCurrentIndex(0)
-            self.only_warnings.setChecked(False)
+            self.set_issue_filters(False, False)
             self.update_filter()
+            self.refresh_issue_list()
             index = self.proxy.mapFromSource(self.model.index(pos, 0))
         if index.isValid():
             self.table.setCurrentIndex(index)
@@ -741,7 +772,8 @@ class ReviewPage(QWidget):
         except (OSError, ValueError, KeyError, TypeError) as exc:
             QMessageBox.warning(self, "Revisão", str(exc))
             return False
-        self.show_document(refreshed, warnings_only=self.only_warnings.isChecked(), extra=self.session_issues)
+        self.show_document(refreshed, warnings_only=self.only_warnings.isChecked(),
+                           blocking_only=self.only_blocking.isChecked(), extra=self.session_issues)
         if index is not None and index < len(refreshed.rows):
             self.focus_row(index)
         if self.memory.isChecked() and not doc.txt:
@@ -812,26 +844,38 @@ class ReviewPage(QWidget):
 
 def choose_issue(parent, doc, issues, seen):
     dialog = QDialog(parent)
-    dialog.setWindowTitle("Avisos antes de importar")
+    dialog.setWindowTitle("Ocorrências antes de importar")
     dialog.resize(760, 460)
     layout = QVBoxLayout(dialog)
-    layout.addWidget(QLabel(f"{len(issues)} aviso(s) pendente(s). Selecione um para abrir no editor."))
+    blockers = [issue for issue in issues if issue.blocking]
+    layout.addWidget(QLabel(f"{len(blockers)} bloqueio(s) e {len(issues) - len(blockers)} aviso(s). "
+                            "Selecione uma ocorrência para abrir no editor."))
+    only_blocking = QCheckBox("Só com bloqueios")
+    only_blocking.setVisible(bool(blockers) and len(blockers) < len(issues))
+    layout.addWidget(only_blocking)
     table = QListView()
     model = IssueModel(table)
     model.refresh(issues, doc, seen)
     table.setModel(model)
     table.setWordWrap(True)
     layout.addWidget(table)
+
+    def show_blockers(checked):
+        model.refresh(blockers if checked else issues, doc, seen)
+        table.setCurrentIndex(model.index(0, 0))
+
+    only_blocking.toggled.connect(show_blockers)
     buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
     review = buttons.addButton("Revisar ocorrência", QDialogButtonBox.AcceptRole)
     proceed = buttons.addButton("Aceitar avisos e importar", QDialogButtonBox.ActionRole)
-    proceed.setEnabled(not any(issue.blocking for issue in issues))
+    proceed.setEnabled(not blockers)
     choice = [None]
 
     def select(index=None):
         row = index.row() if index is not None else table.currentIndex().row()
-        choice[0] = issues[row] if row >= 0 else issues[0]
-        dialog.accept()
+        if model.items:
+            choice[0] = model.items[row] if row >= 0 else model.items[0]
+            dialog.accept()
 
     review.clicked.connect(lambda: select())
     table.doubleClicked.connect(select)

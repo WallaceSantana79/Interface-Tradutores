@@ -53,6 +53,11 @@ def substitute(pattern: QRegularExpression, text: str, replacement: str, regex: 
     return "".join(pieces)
 
 
+_BLOCKER_COLORS = ("#ffc5c9", "#4c131a")
+_WARNING_COLORS = ("#ffe3a2", "#34270c")
+_DRAFT_COLORS = ("#c8e5f8", "#12344b")
+
+
 class ReviewRows(QAbstractTableModel):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -60,6 +65,8 @@ class ReviewRows(QAbstractTableModel):
         self.drafts: dict[int, str] = {}
         self.alerts: set[int] = set()
         self.blockers: set[int] = set()
+        self.saved_alerts: set[int] = set()
+        self.saved_blockers: set[int] = set()
 
     def reset_document(self, doc):
         self.beginResetModel()
@@ -67,6 +74,8 @@ class ReviewRows(QAbstractTableModel):
         self.drafts = {}
         self.alerts = set()
         self.blockers = set()
+        self.saved_alerts = set()
+        self.saved_blockers = set()
         self.endResetModel()
 
     def rowCount(self, parent=QModelIndex()):
@@ -92,11 +101,15 @@ class ReviewRows(QAbstractTableModel):
             number = str(row.line) if row.line is not None else "—"
             if row.txt_line is not None:
                 number += f" / TXT {row.txt_line}"
-            return (row.file, number, row.source, self.text(pos))[index.column()]
-        if role == Qt.BackgroundRole and pos in self.alerts:
-            return QColor("#ffe3a2")
-        if role == Qt.ForegroundRole and pos in self.alerts:
-            return QColor("#34270c")
+            value = (row.file, number, row.source, self.text(pos))[index.column()]
+            if role == Qt.ToolTipRole and pos in self.drafts:
+                return f"Rascunho não salvo\n{value}"
+            return value
+        if role in (Qt.BackgroundRole, Qt.ForegroundRole):
+            colors = (_BLOCKER_COLORS if pos in self.blockers else _WARNING_COLORS if pos in self.alerts
+                      else _DRAFT_COLORS if pos in self.drafts else None)
+            if colors:
+                return QColor(colors[role == Qt.ForegroundRole])
         return None
 
     def stage(self, changes):
@@ -118,18 +131,24 @@ class ReviewFilter(QSortFilterProxyModel):
         self.editing_row: int | None = None
 
     def filterAcceptsRow(self, index, parent):
-        return index == self.editing_row or self.matches_filters(index)
+        return index == self.editing_row or self.matches_filters(index, keep_drafts=True)
 
-    def matches_filters(self, index):
+    def matches_filters(self, index, *, keep_drafts=False):
         model = self.sourceModel()
         if model.doc is None:
             return False
         row = model.doc.rows[index]
+        retain = keep_drafts and index in model.drafts
+        has_blocker = index in model.blockers or (retain and index in model.saved_blockers)
+        has_warning = index in model.alerts or (retain and index in model.saved_alerts)
+        values = (row.file, row.source, model.text(index), getattr(row, "location", ""))
+        if retain and ((self.blocking_only and index in model.saved_blockers)
+                       or (self.warnings_only and index in model.saved_alerts)):
+            values += (row.translation,)
         return ((not self.filename or row.file == self.filename)
-                and (index in model.blockers if self.blocking_only else not self.warnings_only or index in model.alerts)
+                and (has_blocker if self.blocking_only else not self.warnings_only or has_warning)
                 and self.pattern.isValid()
-                and (not self.pattern.pattern() or any(self.pattern.match(value).hasMatch()
-                     for value in (row.file, row.source, model.text(index), getattr(row, "location", "")))))
+                and (not self.pattern.pattern() or any(self.pattern.match(value).hasMatch() for value in values)))
 
 
 class IssueModel(QAbstractTableModel):
@@ -149,9 +168,14 @@ class IssueModel(QAbstractTableModel):
         return 1
 
     def data(self, index, role=Qt.DisplayRole):
-        if not index.isValid() or role not in (Qt.DisplayRole, Qt.ToolTipRole):
+        if not index.isValid():
             return None
         issue = self.items[index.row()]
+        if role in (Qt.BackgroundRole, Qt.ForegroundRole):
+            colors = _BLOCKER_COLORS if issue.blocking else _WARNING_COLORS if issue.identity not in self.seen else None
+            return QColor(colors[role == Qt.ForegroundRole]) if colors else None
+        if role not in (Qt.DisplayRole, Qt.ToolTipRole):
+            return None
         kind = "Bloqueio" if issue.blocking else "Visto" if issue.identity in self.seen else "Aviso"
         location = issue.file
         if issue.row is not None:
@@ -485,6 +509,8 @@ class ReviewPage(QWidget):
         self.session_issues = list(extra)
         self.saved_issues = doc.warnings() if issues is None else list(issues)
         self.model.reset_document(doc)
+        self.model.saved_alerts = {issue.row for issue in self.saved_issues if issue.row is not None}
+        self.model.saved_blockers = {issue.row for issue in self.saved_issues if issue.row is not None and issue.blocking}
         self.save_button.setEnabled(False)
         self.files.blockSignals(True)
         self.files.clear()
@@ -541,9 +567,12 @@ class ReviewPage(QWidget):
             else:
                 self.proxy.invalidateFilter()
             pinned = self.proxy.editing_row
-            outside_filter = pinned is not None and not self.proxy.matches_filters(pinned)
-            count = self.proxy.rowCount() - int(outside_filter)
-            self.count.setText(f"{count} resultado(s)" + (" + fala em edição" if outside_filter else ""))
+            retained = sum(self.proxy.matches_filters(row, keep_drafts=True) and not self.proxy.matches_filters(row)
+                           for row in self.model.drafts) if self.proxy.blocking_only or self.proxy.warnings_only else 0
+            outside_filter = pinned is not None and not self.proxy.matches_filters(pinned, keep_drafts=True)
+            count = self.proxy.rowCount() - retained - int(outside_filter)
+            draft_count = f" + {retained} rascunho(s)" if retained else ""
+            self.count.setText(f"{count} resultado(s)" + draft_count + (" + fala em edição" if outside_filter else ""))
         finally:
             self.filtering = False
 

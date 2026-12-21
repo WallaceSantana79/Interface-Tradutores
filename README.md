@@ -145,6 +145,8 @@ Selecione **Argos (local, experimental)** para traduzir de inglês para portugu�
 
 No Ren'Py, se já houver progresso do Google para a mesma exportação, o Argos pode reaproveitá-lo sem alterar o checkpoint original. O resultado vai para `all_translations.argos_ptbr.txt` no Ren'Py ou `rpgm_translations.argos_ptbr.txt` no RPG Maker. Se algumas falas não passarem na validação, o progresso do Argos fica salvo: selecione esse motor para retomar ou use **Exportar pendências** e **Carregar pendências traduzidas**. Revise a tradução antes de importar: o validador verifica a estrutura, não o sentido.
 
+Se você já terminou a tradução de um jogo Ren'Py e fechou o app, selecione o mesmo jogo em **Projeto** e abra o TXT traduzido em **Importar**. Com os arquivos da exportação ainda no workspace, o app recupera a exportação sem precisar gerar outro TXT ou retomar um checkpoint. O botão **Recuperar última exportação** também pode ser usado nessa tela.
+
 Em CPUs com mais núcleos, o Argos processa lotes em paralelo sem alterar o modelo, a quantização, o tamanho de lote de 16 ou o `beam_size=4`. A saída continua na ordem da exportação. O tempo ativo também é mostrado quando sobram falas pendentes.
 
 ### Chrome Translator local para Ren'Py

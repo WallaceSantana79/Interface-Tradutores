@@ -34,6 +34,39 @@ class CoreWorkflowTests(unittest.TestCase):
         invalid = exportar("renpy", project, self.workspace, renpy_excluded_folders=["../story"])
         self.assertFalse(invalid.success)
 
+    def test_renpy_import_preserves_empty_slots_without_counting_them_as_translated(self) -> None:
+        project = self.root / "Empty Slots Game"
+        tl = project / "game/tl/portuguese"
+        tl.mkdir(parents=True)
+        script = tl / "script.rpy"
+        original = (
+            'translate portuguese sample:\n'
+            '    # e ""\n    e ""\n'
+            '    # ""\n    ""\n'
+            '    # "Who" "Hello"\n    "Quem" "Hello"\n'
+            '    # "" "One"\n    "" "One"\n'
+            '    # voice "clip.ogg"\n    voice "clip.ogg"\n'
+            '    # e "Next"\n    e "Next"\n'
+            'translate portuguese strings:\n'
+            '    old ""\n    new ""\n'
+            '    old "Last"\n    new "Last"\n'
+        )
+        script.write_text(original, encoding="utf-8")
+        self.assertTrue(exportar("renpy", project, self.workspace).success)
+        txt = self.workspace / "renpy/all_translations.txt"
+        content = txt.read_text(encoding="utf-8-sig")
+        for source, target in (("Who", "Pessoa"), ("Hello", "Oi"), ("One", "Um"), ("Next", "Seguinte"), ("Last", "Fim")):
+            content = content.replace(source, target)
+        txt.write_text(content, encoding="utf-8-sig")
+        result = importar("renpy", project, self.workspace, txt, criar_backup=False)
+        self.assertTrue(result.success, result.message)
+        actual = script.read_text(encoding="utf-8-sig")
+        for part in ('# e ""\n    e ""', '# ""\n    ""', '"Pessoa" "Oi"', '"" "Um"',
+                     '# voice "clip.ogg"\n    voice "clip.ogg"', 'e "Seguinte"',
+                     'old ""\n    new ""', 'new "Fim"'):
+            self.assertIn(part, actual)
+        self.assertEqual(result.report["files"][0]["applied"], 5)
+
     def test_renpy_invalid_text_fails_before_replacement_and_quotes_are_reported(self) -> None:
         project = self.root / "Validation Game"
         tl = project / "game" / "tl" / "portuguese"

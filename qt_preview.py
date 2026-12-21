@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QStackedWidget,
     QSpinBox,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -45,6 +46,9 @@ from PySide6.QtWidgets import (
 
 from translator_core.renpy_core import (
     RenpyTranslationMemoryInfo,
+    EXPORT_PLAN_FILENAME as RENPY_EXPORT_PLAN,
+    MAP_FILENAME as RENPY_EXPORT_MAP,
+    PLACEHOLDERS_FILENAME as RENPY_EXPORT_PLACEHOLDERS,
     backup_translation_memory,
     delete_translation_memory,
     list_translation_memories,
@@ -456,6 +460,13 @@ def theme_stylesheet(theme: str) -> str:
         QHeaderView::section {{ background: {colors['surface_alt']}; border: 0; border-bottom: 1px solid {colors['border']}; padding: 8px; font-weight: 700; }}
         QTableWidget::item {{ padding: 8px; }}
         QTableWidget::item:selected {{ background: {colors['selection']}; color: {colors['text']}; }}
+        QTabWidget#importResultTabs::pane {{ border: 1px solid {colors['border']}; }}
+        QTabWidget#importResultTabs QTabBar::tab {{
+            background: {colors['surface']}; border: 1px solid {colors['border']}; padding: 8px 12px;
+        }}
+        QTabWidget#importResultTabs QTabBar::tab:selected {{
+            background: {colors['surface_alt']}; border-bottom: 2px solid {colors['accent']};
+        }}
     """
 
 
@@ -1624,6 +1635,10 @@ class MainWindow(QMainWindow):
         browse.clicked.connect(self.pick_translated_txt)
         row.addWidget(browse)
         layout.addLayout(row)
+        self.restore_import_export_button = QPushButton("Recuperar última exportação")
+        self.restore_import_export_button.clicked.connect(self.restore_import_export)
+        layout.addWidget(self.restore_import_export_button, alignment=Qt.AlignLeft)
+        self.translated_input.editingFinished.connect(self.try_restore_import_export)
         self.rpgm_review_button = QPushButton("Revisar TXT RPG Maker")
         self.rpgm_review_button.clicked.connect(self.open_rpgm_txt_review)
         layout.addWidget(self.rpgm_review_button, alignment=Qt.AlignLeft)
@@ -1654,9 +1669,15 @@ class MainWindow(QMainWindow):
         self.import_button.clicked.connect(self.start_import)
         layout.addWidget(self.import_button, alignment=Qt.AlignLeft)
         self.import_status = QLabel("")
+        self.import_status.setTextFormat(Qt.PlainText)
         self.import_status.setWordWrap(True)
         self.import_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.import_status)
+        self.import_result_sections: list[tuple[str, str]] = []
+        self.import_result_button = QPushButton("Ver resultado da importação")
+        self.import_result_button.setEnabled(False)
+        self.import_result_button.clicked.connect(self.show_import_result)
+        layout.addWidget(self.import_result_button, alignment=Qt.AlignLeft)
         self.import_log_path = None
         self.open_import_log_button = QPushButton("Abrir log da importação")
         self.open_import_log_button.setEnabled(False)
@@ -1694,6 +1715,33 @@ class MainWindow(QMainWindow):
     def open_import_log(self) -> None:
         if self.import_log_path and Path(self.import_log_path).is_file():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.import_log_path)))
+
+    def show_import_result(self) -> None:
+        if not self.import_result_sections or self.last_import_scope != self._translation_scope() or not self._has_current_export():
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Importação concluída")
+        available = dialog.screen().availableGeometry()
+        dialog.resize(min(760, available.width() * 9 // 10), min(520, available.height() * 9 // 10))
+        layout = QVBoxLayout(dialog)
+        tabs = QTabWidget()
+        tabs.setObjectName("importResultTabs")
+        tabs.setUsesScrollButtons(True)
+        for title, contents in self.import_result_sections:
+            view = QPlainTextEdit()
+            view.setReadOnly(True)
+            view.setPlainText(contents)
+            tabs.addTab(view, title)
+        layout.addWidget(tabs, 1)
+        buttons = QDialogButtonBox()
+        if self.open_import_log_button.isEnabled():
+            buttons.addButton("Abrir log", QDialogButtonBox.ActionRole).clicked.connect(self.open_import_log)
+        close = buttons.addButton("Fechar", QDialogButtonBox.AcceptRole)
+        close.setObjectName("primary")
+        close.setDefault(True)
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons)
+        dialog.exec()
 
     def show_rpgm_report(self, *, importing: bool) -> None:
         project = self.current_rpgm_project()
@@ -2418,6 +2466,10 @@ class MainWindow(QMainWindow):
         summary = f"Projeto exportado: {self.export_project}" if current else "Exporte os textos do projeto selecionado para continuar."
         self.translation_summary.setText(summary + (f"\nTXT: {self.generated_path}" if current else ""))
         self.import_summary.setText(summary)
+        if not current and self.engine_combo.currentData() == "renpy":
+            self.import_summary.setText("Selecione o jogo em Projeto e recupere a exportação para usar um TXT já traduzido.")
+        self.restore_import_export_button.setVisible(not current and self.engine_combo.currentData() == "renpy")
+        self.restore_import_export_button.setEnabled(not self.review_operations_busy())
         version_label = f" {version}" if version else ""
         self.project_summary.setText(f"Engine: {self.engine_combo.currentText()}{version_label}\n"
                                      f"Projeto: {raw or '(não selecionado)'}" + (f"\n{unsupported}" if unsupported else ""))
@@ -2430,6 +2482,7 @@ class MainWindow(QMainWindow):
         if self.import_thread is None:
             self.import_button.setEnabled(current)
         last_import = current and self.last_import_scope == self._translation_scope()
+        self.import_result_button.setEnabled(bool(last_import and self.import_result_sections))
         self.rpgm_review_game_button.setVisible(last_import and self.export_engine == "rpgm")
         self.open_imported_game_button.setEnabled(last_import)
         self.open_import_log_button.setEnabled(bool(last_import and self.import_log_path and Path(self.import_log_path).is_file()))
@@ -2668,6 +2721,62 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "Selecione o TXT traduzido", self.translated_input.text(), "Arquivos de texto (*.txt)")
         if path:
             self.translated_input.setText(path)
+            self.try_restore_import_export()
+
+    def try_restore_import_export(self) -> None:
+        translated = self.translated_input.text().strip()
+        if self.project_input.text().strip() and translated and Path(translated).is_file():
+            self.restore_import_export(quiet=True)
+
+    def restore_import_export(self, _checked=False, *, quiet=False) -> None:
+        if self.engine_combo.currentData() != "renpy" or self.review_operations_busy() or self._has_current_export():
+            return
+        try:
+            workspace = self.review_workspace()
+            source = workspace / translation_filename_for_engine("renpy")
+            if not all(path.is_file() for path in (source, workspace / RENPY_EXPORT_MAP, workspace / RENPY_EXPORT_PLACEHOLDERS)):
+                raise ValueError("Faltam arquivos da exportação no workspace.")
+            saved = json.loads(str(self.settings.value("translation/last_renpy_export", "null")))
+            raw = self.project_input.text().strip()
+            language = self.language_input.text().strip()
+            if saved is not None:
+                if not isinstance(saved, list) or len(saved) != 2:
+                    raise ValueError("O registro da última exportação é inválido.")
+                saved_project, saved_language = saved
+                if not isinstance(saved_project, str) or not saved_project or not isinstance(saved_language, str) or not saved_language:
+                    raise ValueError("O registro da última exportação é inválido.")
+                if raw and Path(raw).resolve() != Path(saved_project).resolve():
+                    raise ValueError(f"A última exportação é de outro jogo: {saved_project}. Selecione esse projeto antes de recuperar.")
+                raw, language = saved_project, saved_language
+            if not raw:
+                raise ValueError("Selecione primeiro a pasta do jogo na tela Projeto.")
+            project = Path(raw).resolve()
+            folder = resolve_renpy_portuguese_dir(project, language)
+            if folder is None or not folder.resolve().is_relative_to(project):
+                raise ValueError(f"Não encontrei os arquivos do idioma {language} neste jogo.")
+            plan_path = workspace / RENPY_EXPORT_PLAN
+            if saved is None and not plan_path.is_file():
+                raise ValueError("A exportação não tem um plano para identificar o jogo nem um projeto salvo.")
+            if plan_path.is_file():
+                plan = json.loads(plan_path.read_bytes())
+                if plan.get("game_key") != _memory_game_key(project):
+                    raise ValueError("O plano no workspace pertence a outro jogo.")
+            mapping = json.loads((workspace / RENPY_EXPORT_MAP).read_bytes())
+            folder = folder.resolve()
+            if not isinstance(mapping, dict) or not mapping or any(
+                not (target := (project / relative).resolve()).is_relative_to(folder) or not target.is_file()
+                for relative in mapping.values()
+            ):
+                raise ValueError("Os arquivos do jogo não correspondem à exportação salva.")
+        except (OSError, AttributeError, TypeError, ValueError) as exc:
+            if not quiet:
+                QMessageBox.warning(self, "Exportação salva", f"Não foi possível recuperar a exportação.\n{exc}")
+            return
+        self.export_engine, self.export_project, self.export_language = "renpy", str(project), language
+        self.generated_path = source
+        self.project_input.setText(str(project))
+        self.refresh_export_context()
+        self.import_status.setText("Exportação recuperada. Confira o projeto e o TXT, depois clique em Validar e importar.")
 
     def start_import(self) -> None:
         self.automatic_flow = False
@@ -2675,6 +2784,7 @@ class MainWindow(QMainWindow):
         if self.export_thread is not None or self.import_thread is not None or self.translation_thread is not None or self.lint_process is not None:
             QMessageBox.warning(self, "Operação em andamento", "Aguarde a operação atual terminar.")
             return
+        self.try_restore_import_export()
         project = self.project_input.text().strip()
         if not self._matches_export_project():
             QMessageBox.warning(self, "Exportação necessária", "Exporte novamente o projeto e a engine selecionados antes de importar.")
@@ -2732,11 +2842,10 @@ class MainWindow(QMainWindow):
     def import_complete(self, result: object) -> None:
         self.import_button.setEnabled(True)
         self.export_button.setEnabled(True)
-        self.import_status.setText("\n".join([result.message, *result.warnings]))
+        summary = [result.message]
         if self.export_engine == "rpgm" and result.report:
-            self.import_status.setText(self.import_status.text() + (
-                f"\nConferidos: {result.report['applied']}; alterados: {result.report['changed']}; "
-                f"da memória: {result.report['reused']}."))
+            summary.append(f"Conferidos: {result.report['applied']}; alterados: {result.report['changed']}; "
+                           f"da memória: {result.report['reused']}.")
         if result.success:
             if self.review_import_key is not None:
                 self.review_acknowledged.pop(self.review_import_key, None)
@@ -2753,26 +2862,33 @@ class MainWindow(QMainWindow):
                         raise FileNotFoundError("Configure o arquivo force_language.rpy em Configurações.")
                     target = Path(self.export_project) / "game" / "force_language.rpy"
                     if target.exists() and QMessageBox.question(self, "Substituir force_language", f"Substituir o arquivo existente?\n\n{target}", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-                        self.import_status.setText(self.import_status.text() + "\nforce_language não foi alterado.")
+                        summary.append("force_language não foi alterado.")
                     else:
                         aplicar_force_language(self.export_project, source)
-                        self.import_status.setText(self.import_status.text() + f"\nforce_language aplicado em: {target}")
+                        summary.append(f"force_language aplicado em: {target}")
                 except (OSError, ValueError) as exc:
-                    self.import_status.setText(self.import_status.text() + f"\nNão foi possível aplicar force_language: {exc}")
-            self.remember_project(self.export_project, self.export_engine, translated=True)
-            self.refresh_export_context()
-            self.refresh_memory_data()
-            details = self.import_status.text()
+                    summary.append(f"Não foi possível aplicar force_language: {exc}")
+            warning_count = len(result.warnings)
+            if warning_count:
+                summary.append(f"Avisos registrados: {warning_count}. Consulte a aba Avisos para ver cada ocorrência.")
+            self.import_result_sections = [("Resumo", "\n\n".join(summary))]
+            if warning_count:
+                self.import_result_sections.append((f"Avisos ({warning_count})", "\n\n".join(result.warnings)))
             if self.export_engine == "renpy" and result.report and "files" in result.report:
                 lines = []
                 for entry in result.report["files"]:
                     reused = entry.get("reused")
                     reuse_text = str(reused) if reused is not None else "indisponível (exportação antiga)"
                     lines.append(f"{entry['path']}: {entry['applied']} aplicada(s), {reuse_text} da memória")
-                details += "\n\nPor arquivo:\n" + "\n".join(lines)
-                details += "\n\nRelatório completo: " + str(engine_workspace_dir("renpy", preview_workspace_root()) / "renpy_import_report.json")
-            QMessageBox.information(self, "Importação concluída", details)
+                lines.append("\nRelatório completo: " + str(self.review_workspace() / "renpy_import_report.json"))
+                self.import_result_sections.append((f"Por arquivo ({len(result.report['files'])})", "\n".join(lines)))
+            self.import_status.setText(f"Importação concluída. Avisos registrados: {warning_count}.")
+            self.remember_project(self.export_project, self.export_engine, translated=True)
+            self.refresh_export_context()
+            self.refresh_memory_data()
+            self.show_import_result()
         else:
+            self.import_status.setText(result.message)
             self.refresh_export_context()
             QMessageBox.critical(self, "Falha na importação", result.message)
 
@@ -3442,6 +3558,8 @@ class MainWindow(QMainWindow):
         self.breadcrumb.setText(self.nav_buttons[index].text().upper())
         if index in (PAGE_EXPORT, PAGE_TRANSLATE, PAGE_IMPORT):
             self.refresh_export_context()
+        if index == PAGE_IMPORT:
+            self.try_restore_import_export()
         if index == PAGE_MEMORY and current != PAGE_MEMORY:
             self.select_memory_engine(self.engine_combo.currentData())
             self.refresh_memory_table()

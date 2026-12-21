@@ -7,7 +7,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PySide6.QtCore import QEventLoop, QSettings, QTimer
+    from PySide6.QtCore import QEventLoop, QSettings, QTimer, Qt
     from PySide6.QtGui import QTextCursor
     from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QListView, QMessageBox, QPushButton
     from qt_preview import MainWindow, PAGE_IMPORT, PAGE_PROJECT, PAGE_REVIEW
@@ -159,7 +159,7 @@ class ReviewPageTests(unittest.TestCase):
         self.assertNotIn(0, page.model.alerts)
         self.assertEqual(page.selected_row, 0)
         self.assertEqual(page.proxy.rowCount(), 1)
-        self.assertIn("fala em edição", page.count.text())
+        self.assertIn("rascunho", page.count.text())
         self.assertTrue(page.save())
         self.assertEqual(page.proxy.rowCount(), 0)
         self.assertFalse(page.model.drafts)
@@ -171,7 +171,9 @@ class ReviewPageTests(unittest.TestCase):
         project = self.root / "RPG Maker"
         data = project / "data"
         data.mkdir(parents=True)
-        (data / "Items.json").write_bytes(b'[null,{"name":"Potion","description":"Gives \\\\V[1] HP."}]')
+        (data / "Items.json").write_bytes(
+            b'[null,{"name":"Potion","description":"Gives \\\\V[1] HP."},'
+            b'{"description":"Gives \\\\V[2] MP."}]')
         ws = self.window.rpgm_review_workspace()
         self.assertTrue(exportar("rpgm", project, ws.parent, rpgm_safe_only=True).success)
         txt = ws / "translation.txt"
@@ -184,9 +186,18 @@ class ReviewPageTests(unittest.TestCase):
         self.assertEqual(page.selected_row, 1)
         self.assertNotIn(1, page.model.alerts)
         self.assertNotIn(1, page.model.blockers)
-        self.assertIn("fala em edição", page.count.text())
+        self.assertIn("rascunho", page.count.text())
+        page.focus_row(2)
+        self.app.processEvents()
+        self.assertEqual(page.selected_row, 2)
+        self.assertEqual(page.proxy.rowCount(), 2)
+        self.assertNotIn(1, page.model.blockers)
+        self.assertEqual(page.model.text(1), "Recupera [PLACEHOLDER_0] PV.")
+        page.focus_row(1)
+        self.assertEqual(page.translation.toPlainText(), "Recupera [PLACEHOLDER_0] PV.")
         self.assertTrue(page.save())
-        self.assertEqual(page.proxy.rowCount(), 0)
+        self.assertEqual(page.proxy.rowCount(), 1)
+        self.assertFalse(page.proxy.mapFromSource(page.model.index(1, 0)).isValid())
         self.assertTrue(page.only_blocking.isChecked())
 
     def test_blocking_filter_separates_warnings_and_keeps_file_level_blockers(self):
@@ -203,6 +214,8 @@ class ReviewPageTests(unittest.TestCase):
         page = self.page
         page.show_document(doc, [warning, blocker, structural], warnings_only=True)
         self.assertEqual(page.proxy.rowCount(), 2)
+        self.assertNotEqual(page.model.index(0, 0).data(Qt.BackgroundRole), page.model.index(1, 0).data(Qt.BackgroundRole))
+        self.assertEqual(page.model.index(1, 0).data(Qt.BackgroundRole), page.issue_model.index(1, 0).data(Qt.BackgroundRole))
         page.only_blocking.setChecked(True)
         self.assertFalse(page.only_warnings.isChecked())
         self.assertEqual(page.proxy.rowCount(), 1)

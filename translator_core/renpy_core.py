@@ -591,8 +591,10 @@ def _validate_translation_fragment(translation: str, placeholders: list[str]) ->
     return notices
 
 
-def reintegrar(path: Path, traducoes: list[str], ph_map: list[list[str]], log: TextIO, *, output_path: Path | None = None) -> None:
+def reintegrar(path: Path, traducoes: list[str], ph_map: list[list[str]], log: TextIO, *,
+               output_path: Path | None = None, skipped: set[int] | None = None) -> None:
     name = path.name
+    skipped = skipped or set()
     with path.open("r", encoding="utf-8-sig") as f:
         lines = f.readlines()
 
@@ -625,6 +627,12 @@ def reintegrar(path: Path, traducoes: list[str], ph_map: list[list[str]], log: T
                 i += 1
                 continue
 
+            if all(slot in skipped for slot in range(idx, idx + qtd)):
+                new_lines.append(line)
+                idx += qtd
+                i += 1
+                continue
+
             if qtd >= 2:
                 new_lines.append(line)
                 j = i + 1
@@ -639,7 +647,13 @@ def reintegrar(path: Path, traducoes: list[str], ph_map: list[list[str]], log: T
 
                 if idx + qtd <= len(traducoes):
                     tr_segments = []
+                    original_segments = re.findall(r'"((?:\\.|[^"\\])*)"', lines[j]) if j < len(lines) else []
                     for k in range(qtd):
+                        if idx + k in skipped:
+                            if len(original_segments) != qtd:
+                                raise ValueError(f"{name}, linha {j + 1}: não foi possível preservar um trecho vazio da fala.")
+                            tr_segments.append(original_segments[k])
+                            continue
                         tr = traducoes[idx + k]
                         tags = ph_map[idx + k] if idx + k < len(ph_map) else []
                         tr = restaurar_placeholders(tr, tags)
@@ -650,7 +664,12 @@ def reintegrar(path: Path, traducoes: list[str], ph_map: list[list[str]], log: T
 
                     out = indent + " ".join(f'"{seg}"' for seg in tr_segments) + "\n"
                     new_lines.append(out)
-                    log.write(f"[OK] {name} - multi-quote idx {idx}..{idx + qtd - 1}\n")
+                    if any(slot in skipped for slot in range(idx, idx + qtd)):
+                        for slot in range(idx, idx + qtd):
+                            if slot not in skipped:
+                                log.write(f"[OK] {name} - multi-quote idx {slot}\n")
+                    else:
+                        log.write(f"[OK] {name} - multi-quote idx {idx}..{idx + qtd - 1}\n")
                     idx += qtd
                 else:
                     if j < len(lines):
@@ -736,6 +755,10 @@ def reintegrar(path: Path, traducoes: list[str], ph_map: list[list[str]], log: T
             qtd = len(matches) if matches else 1
 
             new_lines.append(line)
+            if idx in skipped:
+                idx += qtd
+                i += 1
+                continue
             tr = traducoes[idx]
             tags = ph_map[idx] if idx < len(ph_map) else []
             tr = restaurar_placeholders(tr, tags)
@@ -1167,7 +1190,8 @@ def importar_renpy(
                     temporary = Path(temp.name)
                 staged.append((full, temporary, original_hash))
                 file_log = io.StringIO()
-                reintegrar(full, t_map[chave], p_map[chave], file_log, output_path=temporary)
+                skipped = {index for index, item in enumerate(items) if item.get("status") == "skip"}
+                reintegrar(full, t_map[chave], p_map[chave], file_log, output_path=temporary, skipped=skipped)
                 output = file_log.getvalue()
                 log.write(output)
                 if "[FALHA DE TAG]" in output:
@@ -1180,6 +1204,10 @@ def importar_renpy(
                 if plan is not None:
                     expected = {index for index, item in enumerate(items) if item.get("status") != "skip"}
                     if expected != applied_indices:
+                        missing = sorted(expected - applied_indices)
+                        extra = sorted(applied_indices - expected)
+                        log.write(f"[ERRO] {mapa_arquivos[chave]}: {len(missing)} índice(s) ausente(s) {missing[:20]}; "
+                                  f"{len(extra)} inesperado(s) {extra[:20]} (índices começam em 0).\n")
                         raise ValueError(f"Nem todas as falas de {mapa_arquivos[chave]} puderam ser aplicadas; consulte o log.")
                 reused = sum(1 for index in applied_indices if index < len(items) and items[index].get("status") == "memory")
                 file_reports.append({"path": mapa_arquivos[chave], "applied": len(applied_indices), "reused": reused if plan is not None else None, "warnings": file_warnings})

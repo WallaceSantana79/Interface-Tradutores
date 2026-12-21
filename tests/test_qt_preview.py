@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 try:
     from PySide6.QtCore import QEventLoop, QMimeData, QPoint, QPointF, QSettings, QThread, Qt, QTimer, QUrl
     from PySide6.QtGui import QDragEnterEvent, QDropEvent, QWheelEvent
-    from PySide6.QtWidgets import QApplication, QAbstractItemView, QMessageBox
+    from PySide6.QtWidgets import QApplication, QAbstractItemView, QDialogButtonBox, QMessageBox, QTabWidget
     from qt_preview import MainWindow, scan_game_folders
 except ImportError:
     QApplication = None
@@ -256,7 +256,7 @@ class PreviewExportTests(unittest.TestCase):
                     window.project_input.setText(str(game))
                     window.engine_combo.setCurrentIndex(window.engine_combo.findData("rpgm"))
                     self.assertEqual(window.translation_provider.currentData(), ARGOS_LOCAL)
-                    with patch("qt_preview.QMessageBox.information"), patch("qt_preview.QMessageBox.warning") as warning, patch(
+                    with patch.object(window, "show_import_result"), patch("qt_preview.QMessageBox.information"), patch("qt_preview.QMessageBox.warning") as warning, patch(
                         "qt_preview.model_ready", return_value=True
                     ), patch("qt_preview.QMessageBox.question", return_value=QMessageBox.Yes), patch(
                         "translator_core.argos_translate._make_translator", return_value=lambda lines: [line.replace("Hello", "Ola") for line in lines]
@@ -380,7 +380,7 @@ class PreviewExportTests(unittest.TestCase):
                     self.assertFalse(window.rpgm_review_button.isHidden())
                     self.assertFalse(window.rpgm_backup_button.isHidden())
                     self.assertFalse(window.rpgm_export_report_button.isHidden())
-                    with patch("qt_preview.QMessageBox.question", return_value=QMessageBox.Yes), patch(
+                    with patch.object(window, "show_import_result"), patch("qt_preview.QMessageBox.question", return_value=QMessageBox.Yes), patch(
                         "qt_preview.QMessageBox.information"
                     ), patch("qt_preview.QMessageBox.critical") as failure, patch(
                         "qt_preview.QMessageBox.warning", return_value=QMessageBox.Yes
@@ -576,6 +576,45 @@ class PreviewExportTests(unittest.TestCase):
                         self.assertTrue(window.active_argos_config.reuse_google)
                         self.assertTrue(window.active_argos_config.allow_download)
                     self.assertEqual(google.read_text(encoding="utf-8"), "google")
+                finally:
+                    window.close()
+                    app.processEvents()
+
+    def test_renpy_recovers_finished_export_for_import_without_checkpoint(self) -> None:
+        from translator_core.orchestrator import exportar
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            root = Path(tmp)
+            project = root / "Example"
+            folder = project / "game/tl/portuguese"
+            folder.mkdir(parents=True)
+            (folder / "script.rpy").write_bytes(b'translate portuguese example:\n    # e "Hello."\n    e ""\n')
+            workspace = root / "work"
+            self.assertTrue(exportar("renpy", project, workspace).success)
+            translated = workspace / "renpy/all_translations.argos_ptbr.txt"
+            translated.write_bytes((workspace / "renpy/all_translations.txt").read_bytes().replace(b"Hello.", b"Ola."))
+            settings = QSettings(str(root / "settings.ini"), QSettings.IniFormat)
+            with patch("qt_preview.QSettings", return_value=settings), patch("qt_preview.preview_workspace_root", return_value=workspace):
+                window = MainWindow()
+                try:
+                    other = root / "Other"
+                    other_folder = other / "game/tl/portuguese"
+                    other_folder.mkdir(parents=True)
+                    (other_folder / "script.rpy").write_bytes((folder / "script.rpy").read_bytes())
+                    window.project_input.setText(str(other))
+                    window.translated_input.setText(str(translated))
+                    window.try_restore_import_export()
+                    self.assertFalse(window.import_button.isEnabled())
+                    window.project_input.setText(str(project))
+                    window.try_restore_import_export()
+                    self.assertTrue(window.import_button.isEnabled())
+                    self.assertEqual(window.translated_input.text(), str(translated))
+                    self.assertEqual(window.export_project, str(project.resolve()))
+                    with patch("qt_preview.ImportWorker"), patch("qt_preview.QThread") as thread:
+                        window.start_import()
+                        thread.return_value.start.assert_called_once()
+                    window.import_thread = None
                 finally:
                     window.close()
                     app.processEvents()
@@ -1103,7 +1142,7 @@ class PreviewExportTests(unittest.TestCase):
                 self.assertEqual(window.generated_path, Path(tmp) / "InterfaceTradutores" / "workspace" / "renpy" / "all_translations.txt")
                 translated = window.generated_path.read_text(encoding="utf-8-sig").replace("Hello", "Ola")
                 window.generated_path.write_text(translated, encoding="utf-8-sig")
-                with patch("qt_preview.QMessageBox.information"), patch("qt_preview.QMessageBox.warning", return_value=QMessageBox.Yes), patch("qt_preview.QMessageBox.critical"):
+                with patch.object(window, "show_import_result"), patch("qt_preview.QMessageBox.warning", return_value=QMessageBox.Yes), patch("qt_preview.QMessageBox.critical"):
                     window.start_import()
                     self.assertIsNotNone(window.import_thread)
                     import_loop = QEventLoop()
@@ -1113,3 +1152,66 @@ class PreviewExportTests(unittest.TestCase):
                     app.processEvents()
                 self.assertIn('e "Ola"', (tl / "script.rpy").read_text(encoding="utf-8-sig"))
                 window.close()
+
+    def test_import_result_scrolls_large_reports_with_close_outside_tabs(self) -> None:
+        from qt_preview import PAGE_IMPORT
+        from translator_core.models import JobResult
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / ".tmp_tests") as tmp:
+            root = Path(tmp)
+            settings = QSettings(str(root / "settings.ini"), QSettings.IniFormat)
+            source = root / "all_translations.txt"
+            source.touch()
+            log = root / "renpy_import_log.txt"
+            log.touch()
+            warnings = [f"game/tl/portuguese/script_{i}.rpy: aviso" for i in range(240)]
+            files = [{"path": f"script_{i}.rpy", "applied": 2, "reused": 1} for i in range(400)]
+            shown = []
+
+            def inspect_dialog(dialog):
+                shown.append(dialog.windowTitle())
+                dialog.show()
+                app.processEvents()
+                self.assertLessEqual(dialog.frameGeometry().height(), dialog.screen().availableGeometry().height())
+                tabs = dialog.findChild(QTabWidget)
+                buttons = dialog.findChild(QDialogButtonBox)
+                self.assertEqual([tabs.tabText(i) for i in range(tabs.count())], ["Resumo", "Avisos (240)", "Por arquivo (400)"])
+                for index, end_text in ((1, warnings[-1]), (2, "script_399.rpy: 2 aplicada(s)")):
+                    tabs.setCurrentIndex(index)
+                    app.processEvents()
+                    view = tabs.currentWidget()
+                    self.assertTrue(view.isReadOnly())
+                    self.assertIn(end_text, view.toPlainText())
+                    bar = view.verticalScrollBar()
+                    self.assertGreater(bar.maximum(), 0)
+                    bar.setValue(bar.maximum())
+                    self.assertTrue(buttons.isVisible())
+                    self.assertGreater(buttons.geometry().top(), tabs.geometry().bottom())
+                with patch("qt_preview.QDesktopServices.openUrl") as open_url:
+                    next(button for button in buttons.buttons() if button.text() == "Abrir log").click()
+                    open_url.assert_called_once_with(QUrl.fromLocalFile(str(log)))
+                next(button for button in buttons.buttons() if button.text() == "Fechar").click()
+                self.assertFalse(dialog.isVisible())
+
+            with patch("qt_preview.QSettings", return_value=settings):
+                window = MainWindow()
+                try:
+                    window.project_input.setText(str(root))
+                    window.export_project = str(root)
+                    window.export_engine, window.export_language = "renpy", "portuguese"
+                    window.generated_path = source
+                    window.force_language_check.setChecked(False)
+                    window.show_page(PAGE_IMPORT)
+                    result = JobResult(True, "Importação Ren'Py concluída.", warnings, log_file=str(log), report={"files": files})
+                    with patch("qt_preview.QDialog.exec", new=inspect_dialog):
+                        window.import_complete(result)
+                        self.assertNotIn(warnings[0], window.import_status.text())
+                        self.assertIn("240", window.import_status.text())
+                        self.assertTrue(window.import_result_button.isEnabled())
+                        window.show_import_result()
+                        self.assertEqual(shown, ["Importação concluída"] * 2)
+                    window.project_input.setText(str(root / "other"))
+                    self.assertFalse(window.import_result_button.isEnabled())
+                finally:
+                    window.close()

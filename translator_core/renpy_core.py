@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from typing import TextIO
 
 from .models import JobResult
-from .renpy_ui_terms import UI_TERMS_FILENAME, menu_label
+from .renpy_ui_terms import UI_TERMS_FILENAME, menu_label, preserves_date
 from .utils import create_backup_snapshot, ensure_directory
 
 TRANSLATIONS_FILENAME = "all_translations.txt"
@@ -477,8 +477,8 @@ def _extract_text_slots(caminho: Path, *, ui_labels: dict[int, str] | None = Non
             matches = extract_all_quoted_text(linha)
             for quoted in matches:
                 protegido, phs = proteger_placeholders(quoted)
-                if ui_labels is not None and strings_block and len(matches) == 1 and not phs:
-                    label = menu_label(caminho, protegido)
+                if ui_labels is not None and strings_block and len(matches) == 1:
+                    label = menu_label(caminho, protegido, phs)
                     if label is not None:
                         ui_labels[len(textos)] = label
                 textos.append(protegido)
@@ -846,7 +846,7 @@ def exportar_renpy(
     reused_count = 0
     new_count = 0
     plan_files: list[dict] = []
-    ui_terms: dict[int, list[str]] = {}
+    ui_terms: dict[int, tuple[str, str, str, list[str]]] = {}
     txt_line = 0
 
     with translations_path.open("w", encoding="utf-8-sig") as f_txt, placeholders_path.open(
@@ -878,7 +878,7 @@ def exportar_renpy(
                 speaker = speakers[idx_t]
                 memory_entry = _memory_entry_for_source(
                     memory, texto, hash_value, speaker, phs, allow_speaker_memory=not conflict, ui_label=ui_label,
-                ) if memory else None
+                ) if memory and not (ui_label and preserves_date(relpath, texto, phs)) else None
                 if memory_entry is not None:
                     reused_count += 1
                     plan_items.append(
@@ -920,7 +920,7 @@ def exportar_renpy(
             txt_line += 1
             for idx_t, texto in enumerate(output_texts):
                 if idx_t in output_labels:
-                    ui_terms[txt_line] = [chave_arquivo, texto, output_labels[idx_t]]
+                    ui_terms[txt_line] = (chave_arquivo, texto, output_labels[idx_t], output_placeholders[idx_t])
                 f_txt.write(texto + "\n\n")
                 txt_line += len((texto + "\n\n").splitlines())
             if not output_texts:
@@ -1083,6 +1083,8 @@ def _update_translation_memory_from_import(
             if not source:
                 continue
             ui_label = item.get("ui_label") is True
+            if ui_label and preserves_date(relpath, source, item.get("placeholders") or []):
+                continue
             entry_hash = _source_hash(source, ui_label=ui_label)
             variants = {} if ui_label else _speaker_variants(memory, entry_hash)
             if variants:

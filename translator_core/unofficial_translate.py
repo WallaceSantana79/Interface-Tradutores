@@ -442,7 +442,8 @@ class _Progress:
         if UI_TERMS_FILENAME not in self.fingerprint:
             return {}
         entries = json.loads((self.source.parent / UI_TERMS_FILENAME).read_bytes())
-        if not isinstance(entries, dict):
+        files = json.loads((self.source.parent / MAP_FILENAME).read_bytes())
+        if not isinstance(entries, dict) or not isinstance(files, dict):
             raise ValueError("Metadados de rótulos Ren'Py inválidos. Exporte novamente.")
         labels = {}
         section = ""
@@ -450,10 +451,17 @@ class _Progress:
             text = line.rstrip("\r\n")
             if HEADER_RE.fullmatch(text):
                 section = text.split()[1]
-            key = str(index)
-            if section and key in entries and (label := menu_label("screens.rpy", text)) is not None:
-                if entries[key] == [section, text, label]:
-                    labels[index] = label
+            entry = entries.get(str(index))
+            file = files.get(section)
+            if not isinstance(entry, list) or len(entry) not in (3, 4) or not isinstance(file, str):
+                continue
+            expected_section, expected_text, expected_label = entry[:3]
+            placeholders = entry[3] if len(entry) == 4 else []
+            if (section == expected_section and text == expected_text and isinstance(placeholders, list)
+                    and all(isinstance(ph, str) for ph in placeholders)):
+                label = menu_label(file, text, placeholders)
+                if label is not None and label == expected_label:
+                    labels[index] = self.validate(text, label)
         if len(labels) != len(entries):
             raise ValueError("Os rótulos Ren'Py não correspondem ao TXT original. Exporte novamente.")
         return labels

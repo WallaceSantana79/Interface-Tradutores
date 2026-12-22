@@ -335,7 +335,7 @@ def translate_renpy_argos(config: ArgosTranslateConfig) -> JobResult:
         return JobResult(
             True, f"Tradução Argos concluída: {output}\nTempo ativo total: {elapsed():.1f} s. "
             f"Falas recuperadas por trechos nesta execução: {recovered}; aproveitadas do Google: {google_count}."
-            + (f" Rótulos de interface pelo glossário: {ui_labels}." if ui_labels else ""),
+            + (f" Textos de interface resolvidos sem o modelo: {ui_labels}." if ui_labels else ""),
             warnings=["Revise o resultado: a validação de códigos não verifica o sentido da tradução."],
             generated_files=[str(output)], report=details(),
         )

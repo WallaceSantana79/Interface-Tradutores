@@ -149,7 +149,7 @@ Se você já terminou a tradução de um jogo Ren'Py e fechou o app, selecione o
 
 Em CPUs com mais núcleos, o Argos processa lotes em paralelo sem alterar o modelo, a quantização, o tamanho de lote de 16 ou o `beam_size=4`. A saída continua na ordem da exportação. O tempo ativo também é mostrado quando sobram falas pendentes.
 
-O Argos usa um glossário curto para rótulos exatos da interface Ren'Py em `screens.rpy`, como **Voltar**, **Pular**, **Auto** e **Salvar**. A mesma palavra em uma fala continua sendo traduzida normalmente. O glossário entra em novas exportações; para corrigir apenas alguns botões de um jogo já traduzido, use a tela **Revisão Ren'Py**.
+O Argos usa um glossário local para rótulos, preferências e mensagens de confirmação da interface Ren'Py em `screens.rpy` e `common.rpy`. A lista é revisada em PT-BR, com os [arquivos de tradução do Ren'Py](https://github.com/renpy/renpy/tree/master/launcher/game/tl/portuguese) como referência. Termos reconhecidos não precisam passar pelo modelo; a mesma palavra em uma fala continua sendo traduzida normalmente. O Argos também mantém os dias, meses e formatos de data/hora reconhecidos nesses arquivos iguais ao original. Essas regras entram em novas exportações. Para corrigir apenas alguns textos de um jogo já traduzido, use a tela **Revisão Ren'Py**.
 
 ### Chrome Translator local para Ren'Py
 

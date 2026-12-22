@@ -75,6 +75,64 @@ class ArgosTests(unittest.TestCase):
             export = renpy.exportar_renpy(project, self.root)
             self.assertEqual(export.report["new"], 0)
 
+    def test_renpy_glossary_preserves_save_dates_and_escaped_confirmations(self):
+        from translator_core import renpy_core as renpy
+
+        project = self.root / "Game"
+        tl = project / "game/tl/portuguese"
+        tl.mkdir(parents=True)
+        common = {
+            "Quick save complete.": "Salvamento rápido concluído.",
+            "Are you sure you want to overwrite your save?": "Quer substituir este salvamento?",
+            r"LOADING WILL LOSE UNSAVED PROGRESS.\nARE YOU SURE YOU WANT TO DO THIS?":
+                r"CARREGAR O JOGO DESCARTARÁ O PROGRESSO NÃO SALVO.\nQUER CONTINUAR?",
+            "{#weekday}Monday": "{#weekday}Monday",
+            "{#month_short}Oct": "{#month_short}Oct",
+            "%b %d, %H:%M": "%b %d, %H:%M",
+        }
+        screens = {"Text Speed": "Velocidade do texto", "Q.Load": "Carregar ráp.",
+                   "{#file_time}%d": "{#file_time}%d"}
+        for file, entries in (("common.rpy", common), ("screens.rpy", screens)):
+            (tl / file).write_text("translate portuguese strings:\n" + "".join(
+                f'    old "{source}"\n    new ""\n' for source in entries
+            ), encoding="utf-8")
+        (tl / "script.rpy").write_text('translate portuguese strings:\n    old "Text Speed"\n    new ""\n', encoding="utf-8")
+
+        with patch.dict(os.environ, {renpy.MEMORY_ENV_VAR: str(self.root / "memory")}):
+            source, phs = renpy.proteger_placeholders("{#weekday}Monday")
+            renpy._save_translation_memory(project, {"entries": {renpy._source_hash(source, ui_label=True): {
+                "source": source, "translation": "[PLACEHOLDER_0]Segunda-feira", "placeholders": phs,
+            }}})
+            export = renpy.exportar_renpy(project, self.root)
+            self.assertTrue(export.success, export.message)
+            self.assertEqual(export.report["reused"], 0)
+            with patch("translator_core.argos_translate._make_translator") as make:
+                make.return_value.return_value = ["Ritmo da escrita"]
+                result = translate_renpy_argos(ArgosTranslateConfig(self.source, self.model))
+                self.assertTrue(result.success, result.message)
+                make.return_value.assert_called_once_with(["Text Speed"])
+            self.assertEqual(result.report["ui_labels"], len(common) + len(screens))
+            imported = renpy.importar_renpy(project, self.root, result.generated_files[0])
+            self.assertTrue(imported.success, imported.message)
+            for file, entries in (("common.rpy", common), ("screens.rpy", screens)):
+                actual = (tl / file).read_text(encoding="utf-8-sig")
+                for target in entries.values():
+                    self.assertIn(f'new "{target}"', actual)
+            self.assertIn('new "Ritmo da escrita"', (tl / "script.rpy").read_text(encoding="utf-8-sig"))
+
+    def test_argos_opens_screen_glossary_metadata_from_previous_release(self):
+        from translator_core import renpy_core as renpy
+        from translator_core.renpy_ui_terms import UI_TERMS_FILENAME
+
+        self.source.write_text("=== ARQUIVO_000 ===\nBack\n", encoding="utf-8")
+        (self.root / renpy.MAP_FILENAME).write_text('{"ARQUIVO_000":"game/tl/portuguese/screens.rpy"}', encoding="utf-8")
+        (self.root / UI_TERMS_FILENAME).write_text('{"1":["ARQUIVO_000","Back","Voltar"]}', encoding="utf-8")
+        with patch("translator_core.argos_translate._make_translator") as make:
+            result = translate_renpy_argos(ArgosTranslateConfig(self.source, self.model))
+            self.assertTrue(result.success, result.message)
+            make.assert_not_called()
+        self.assertIn("Voltar", Path(result.generated_files[0]).read_text(encoding="utf-8-sig"))
+
     def test_continue_google_without_modifying_its_checkpoint(self):
         google = _Progress.load(self.source, "project")
         google.record("Hello [PLACEHOLDER_0]!", "Olá [PLACEHOLDER_0]!")

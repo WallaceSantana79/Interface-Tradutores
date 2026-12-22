@@ -249,6 +249,7 @@ def translate_renpy_argos(config: ArgosTranslateConfig) -> JobResult:
     started = last_save = time.monotonic()
     state = None
     recovered = 0
+    ui_labels = 0
 
     def elapsed() -> float:
         return state.elapsed + time.monotonic() - started
@@ -275,11 +276,20 @@ def translate_renpy_argos(config: ArgosTranslateConfig) -> JobResult:
         return {
             "elapsed_seconds": elapsed(), "validated": state.completed_occurrences,
             "pending": state.occurrences.total() - state.completed_occurrences, "recovered": recovered,
+            "ui_labels": ui_labels,
         }
 
     try:
         state = _Progress.load(source, config.source_scope, ARGOS_LOCAL)
         _check_cancel(config.cancel_event)
+        labels = state.argos_ui_labels()
+        ui_labels = len(labels)
+        # The checkpoint deduplicates by original text. Skip model work only when
+        # every occurrence is a label; mixed dialogue/label results split at output.
+        label_counts = Counter(state.lines[index].rstrip("\r\n") for index in labels)
+        for text, count in label_counts.items():
+            if count == state.occurrences[text]:
+                state.record(text, state.validate(text, labels[state.first_line[text]]))
         google_count = 0
         if config.reuse_google:
             try:
@@ -324,7 +334,8 @@ def translate_renpy_argos(config: ArgosTranslateConfig) -> JobResult:
         output = state.finish()
         return JobResult(
             True, f"Tradução Argos concluída: {output}\nTempo ativo total: {elapsed():.1f} s. "
-            f"Falas recuperadas por trechos nesta execução: {recovered}; aproveitadas do Google: {google_count}.",
+            f"Falas recuperadas por trechos nesta execução: {recovered}; aproveitadas do Google: {google_count}."
+            + (f" Rótulos de interface pelo glossário: {ui_labels}." if ui_labels else ""),
             warnings=["Revise o resultado: a validação de códigos não verifica o sentido da tradução."],
             generated_files=[str(output)], report=details(),
         )

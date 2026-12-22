@@ -149,6 +149,8 @@ Se você já terminou a tradução de um jogo Ren'Py e fechou o app, selecione o
 
 Em CPUs com mais núcleos, o Argos processa lotes em paralelo sem alterar o modelo, a quantização, o tamanho de lote de 16 ou o `beam_size=4`. A saída continua na ordem da exportação. O tempo ativo também é mostrado quando sobram falas pendentes.
 
+O Argos usa um glossário curto para rótulos exatos da interface Ren'Py em `screens.rpy`, como **Voltar**, **Pular**, **Auto** e **Salvar**. A mesma palavra em uma fala continua sendo traduzida normalmente. O glossário entra em novas exportações; para corrigir apenas alguns botões de um jogo já traduzido, use a tela **Revisão Ren'Py**.
+
 ### Chrome Translator local para Ren'Py
 
 Selecione **Chrome Translator (local, experimental)** para traduzir de inglês para português. Requer o Google Chrome atualizado com a [Translator API](https://developer.chrome.com/docs/ai/translator-api) disponível. O app abre o navegador em segundo plano com um perfil separado em `%LOCALAPPDATA%\InterfaceTradutores\chrome-translator-profile` no Windows. O Chrome pode baixar o modelo na primeira execução, mas as falas são traduzidas no dispositivo em uma página local sem acesso à rede.

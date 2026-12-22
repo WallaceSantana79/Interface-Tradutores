@@ -34,6 +34,47 @@ class ArgosTests(unittest.TestCase):
         self.source.write_bytes(self.original.encode("utf-8"))
         self.model = self.root / "models" / MODEL_ID
 
+    def test_renpy_screen_labels_do_not_change_identical_dialogue_or_reuse_generic_memory(self):
+        from translator_core import renpy_core as renpy
+
+        project = self.root / "Game"
+        tl = project / "game/tl/portuguese"
+        tl.mkdir(parents=True)
+        screens = tl / "screens.rpy"
+        script = tl / "script.rpy"
+        glossary = {"Back": "Voltar", "History": "História", "Skip": "Pular", "Auto": "Auto",
+                    "Save": "Salvar", "Load": "Carregar", "Menu": "Menu", "Quit": "Sair"}
+        screens.write_text("translate portuguese strings:\n" + "".join(f'    old "{s}"\n    new ""\n' for s in glossary), encoding="utf-8")
+        script.write_text('translate portuguese scene_1:\n    # e "Back"\n    e ""\n', encoding="utf-8")
+
+        with patch.dict(os.environ, {renpy.MEMORY_ENV_VAR: str(self.root / "memory")}):
+            renpy._save_translation_memory(project, {"entries": {renpy._source_hash("Save"): {
+                "source": "Save", "translation": "Salve", "placeholders": [],
+            }}})
+            for reuse in (False, True):
+                with self.subTest(reuse=reuse):
+                    export = renpy.exportar_renpy(project, self.root, use_translation_memory=reuse)
+                    self.assertTrue(export.success, export.message)
+                    with patch("translator_core.argos_translate._make_translator") as make:
+                        make.return_value.return_value = ["Para trás"]
+                        result = translate_renpy_argos(ArgosTranslateConfig(self.source, self.model))
+                        make.return_value.assert_called_once_with(["Back"])
+                    self.assertTrue(result.success, result.message)
+                    self.assertEqual(result.report["ui_labels"], len(glossary))
+                    target = Path(result.generated_files[0])
+                    blocks = renpy.carregar_traducoes_global(target)
+                    self.assertEqual(blocks["ARQUIVO_000"], list(glossary.values()))
+                    self.assertEqual(blocks["ARQUIVO_001"], ["Para trás"])
+            result = renpy.importar_renpy(project, self.root, target)
+            self.assertTrue(result.success, result.message)
+            self.assertIn('new "Salvar"', screens.read_text(encoding="utf-8-sig"))
+            self.assertIn('e "Para trás"', script.read_text(encoding="utf-8-sig"))
+            memory = renpy._load_translation_memory(project)["entries"]
+            self.assertEqual(memory[renpy._source_hash("Save")]["translation"], "Salve")
+            self.assertEqual(memory[renpy._source_hash("Save", ui_label=True)]["translation"], "Salvar")
+            export = renpy.exportar_renpy(project, self.root)
+            self.assertEqual(export.report["new"], 0)
+
     def test_continue_google_without_modifying_its_checkpoint(self):
         google = _Progress.load(self.source, "project")
         google.record("Hello [PLACEHOLDER_0]!", "Olá [PLACEHOLDER_0]!")

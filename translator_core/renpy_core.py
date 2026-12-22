@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import TextIO
 
 from .models import JobResult
+from .renpy_ui_terms import UI_TERMS_FILENAME, menu_label
 from .utils import create_backup_snapshot, ensure_directory
 
 TRANSLATIONS_FILENAME = "all_translations.txt"
@@ -237,8 +238,9 @@ def translation_memory_identity_conflict(project_dir: str | Path) -> str | None:
     return None
 
 
-def _source_hash(source_text: str) -> str:
-    return hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+def _source_hash(source_text: str, *, ui_label: bool = False) -> str:
+    key = "renpy-screen-label\0" + source_text if ui_label else source_text
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
 def _load_translation_memory(project_dir: str | Path) -> dict:
@@ -295,9 +297,9 @@ def _speaker_variants(memory: dict, source_hash: str) -> dict:
 
 def _memory_entry_for_source(
     memory: dict, source_text: str, source_hash: str, speaker: str | None, placeholders: list[str], *,
-    allow_speaker_memory: bool = True,
+    allow_speaker_memory: bool = True, ui_label: bool = False,
 ) -> dict | None:
-    variants = _speaker_variants(memory, source_hash)
+    variants = {} if ui_label else _speaker_variants(memory, source_hash)
     # Once an approved variant exists, the old generic entry is ambiguous.
     if variants:
         entry = variants.get(speaker) if allow_speaker_memory else None
@@ -425,7 +427,7 @@ def dialogue_speaker(prefix: str) -> str | None:
     return None
 
 
-def _extract_text_slots(caminho: Path) -> tuple[list[str], list[list[str]], list[str | None]]:
+def _extract_text_slots(caminho: Path, *, ui_labels: dict[int, str] | None = None) -> tuple[list[str], list[list[str]], list[str | None]]:
     textos: list[str] = []
     placeholders_list: list[list[str]] = []
     speakers: list[str | None] = []
@@ -434,11 +436,13 @@ def _extract_text_slots(caminho: Path) -> tuple[list[str], list[list[str]], list
         linhas = f.readlines()
 
     dialogue_block = False
+    strings_block = False
     for idx, linha in enumerate(linhas):
         stripped = linha.lstrip()
         if stripped.strip() and not linha[0].isspace() and not stripped.startswith("#"):
             header = _TRANSLATE_BLOCK.fullmatch(stripped.strip())
             dialogue_block = bool(header and header[2] not in {"strings", "python", "style"})
+            strings_block = bool(header and header[2] == "strings")
 
         if stripped.startswith("#") and re.match(r"#\s*voice\b", stripped):
             textos.append("")
@@ -473,6 +477,10 @@ def _extract_text_slots(caminho: Path) -> tuple[list[str], list[list[str]], list
             matches = extract_all_quoted_text(linha)
             for quoted in matches:
                 protegido, phs = proteger_placeholders(quoted)
+                if ui_labels is not None and strings_block and len(matches) == 1 and not phs:
+                    label = menu_label(caminho, protegido)
+                    if label is not None:
+                        ui_labels[len(textos)] = label
                 textos.append(protegido)
                 placeholders_list.append(phs)
                 speakers.append(None)
@@ -816,13 +824,14 @@ def exportar_renpy(
             message="Nenhum arquivo .rpy encontrado para exportação. Confira a pasta de tradução e os filtros selecionados.",
         )
 
-    export_entries: list[tuple[str, list[str], list[list[str]], list[str | None]]] = []
+    export_entries: list[tuple[str, list[str], list[list[str]], list[str | None], dict[int, str]]] = []
 
     for caminho in arquivos_rpy:
-        textos, phs_list, speakers = _extract_text_slots(caminho)
+        ui_labels: dict[int, str] = {}
+        textos, phs_list, speakers = _extract_text_slots(caminho, ui_labels=ui_labels)
         if textos:
             relpath = caminho.relative_to(project).as_posix()
-            export_entries.append((relpath, textos, phs_list, speakers))
+            export_entries.append((relpath, textos, phs_list, speakers, ui_labels))
 
     mapa_arquivos: dict[str, str] = {}
     translations_path = workspace / TRANSLATIONS_FILENAME
@@ -832,20 +841,23 @@ def exportar_renpy(
     memory = _load_translation_memory(project) if use_translation_memory else None
     total_texts = sum(
         sum(1 for texto in textos if texto != "")
-        for _relpath, textos, _placeholders, _speakers in export_entries
+        for _relpath, textos, _placeholders, _speakers, _ui_labels in export_entries
     )
     reused_count = 0
     new_count = 0
     plan_files: list[dict] = []
+    ui_terms: dict[int, list[str]] = {}
+    txt_line = 0
 
     with translations_path.open("w", encoding="utf-8-sig") as f_txt, placeholders_path.open(
         "w", encoding="utf-8-sig"
     ) as f_ph:
-        for i, (relpath, textos, placeholders, speakers) in enumerate(export_entries):
+        for i, (relpath, textos, placeholders, speakers, ui_labels) in enumerate(export_entries):
             chave_arquivo = f"ARQUIVO_{i:03d}"
             mapa_arquivos[chave_arquivo] = relpath
             visible_texts: list[str] = []
             visible_placeholders: list[list[str]] = []
+            visible_labels: dict[int, str] = {}
             plan_items: list[dict] = []
 
             for idx_t, texto in enumerate(textos):
@@ -860,10 +872,12 @@ def exportar_renpy(
                         }
                     )
                     continue
-                hash_value = _source_hash(texto)
+                label = ui_labels.get(idx_t)
+                ui_label = label is not None
+                hash_value = _source_hash(texto, ui_label=ui_label)
                 speaker = speakers[idx_t]
                 memory_entry = _memory_entry_for_source(
-                    memory, texto, hash_value, speaker, phs, allow_speaker_memory=not conflict,
+                    memory, texto, hash_value, speaker, phs, allow_speaker_memory=not conflict, ui_label=ui_label,
                 ) if memory else None
                 if memory_entry is not None:
                     reused_count += 1
@@ -875,11 +889,14 @@ def exportar_renpy(
                             "speaker": speaker,
                             "translation": memory_entry["translation"],
                             "placeholders": phs,
+                            **({"ui_label": True} if ui_label else {}),
                         }
                     )
                     continue
 
                 new_count += 1
+                if label is not None:
+                    visible_labels[len(visible_texts)] = label
                 visible_texts.append(texto)
                 visible_placeholders.append(phs)
                 plan_items.append(
@@ -890,19 +907,25 @@ def exportar_renpy(
                         "speaker": speaker,
                         "new_index": len(visible_texts) - 1,
                         "placeholders": phs,
+                        **({"ui_label": True} if ui_label else {}),
                     }
                 )
 
             plan_files.append({"key": chave_arquivo, "relpath": relpath, "items": plan_items})
             output_texts = visible_texts if use_translation_memory else textos
             output_placeholders = visible_placeholders if use_translation_memory else placeholders
+            output_labels = visible_labels if use_translation_memory else ui_labels
 
             f_txt.write(f"=== {chave_arquivo} ===\n")
+            txt_line += 1
             for idx_t, texto in enumerate(output_texts):
-                f_txt.write(texto)
-                if idx_t < len(output_texts) - 1:
-                    f_txt.write("\n\n")
-            f_txt.write("\n\n")
+                if idx_t in output_labels:
+                    ui_terms[txt_line] = [chave_arquivo, texto, output_labels[idx_t]]
+                f_txt.write(texto + "\n\n")
+                txt_line += len((texto + "\n\n").splitlines())
+            if not output_texts:
+                f_txt.write("\n\n")
+                txt_line += 2
 
             f_ph.write(f"=== {chave_arquivo} ===\n")
             for phs in output_placeholders:
@@ -913,6 +936,12 @@ def exportar_renpy(
         json.dump(mapa_arquivos, f_map, indent=4, ensure_ascii=False)
 
     generated_files = [str(translations_path), str(placeholders_path), str(map_path)]
+    terms_path = workspace / UI_TERMS_FILENAME
+    if ui_terms:
+        terms_path.write_text(json.dumps(ui_terms, ensure_ascii=False), encoding="utf-8")
+        generated_files.append(str(terms_path))
+    else:
+        terms_path.unlink(missing_ok=True)
     warnings: list[str] = []
     if use_translation_memory:
         plan = {
@@ -1053,8 +1082,9 @@ def _update_translation_memory_from_import(
             source = str(item.get("source") or "")
             if not source:
                 continue
-            entry_hash = _source_hash(source)
-            variants = _speaker_variants(memory, entry_hash)
+            ui_label = item.get("ui_label") is True
+            entry_hash = _source_hash(source, ui_label=ui_label)
+            variants = {} if ui_label else _speaker_variants(memory, entry_hash)
             if variants:
                 approved = variants.get(item.get("speaker"))
                 if (item.get("status") == "memory" and isinstance(approved, dict)

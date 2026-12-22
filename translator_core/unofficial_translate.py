@@ -23,6 +23,7 @@ from uuid import uuid4
 
 from .models import JobResult
 from .renpy_core import EXPORT_PLAN_FILENAME, MAP_FILENAME, PLACEHOLDERS_FILENAME
+from .renpy_ui_terms import UI_TERMS_FILENAME, menu_label
 from . import rpgm_core
 
 
@@ -265,9 +266,11 @@ def _needs_translation(text: str) -> bool:
     return bool(text.strip()) and not HEADER_RE.fullmatch(text.strip()) and any(char.isalpha() for char in TOKEN_RE.sub("", text))
 
 
-def _export_fingerprint(source: Path) -> dict[str, str]:
+def _export_fingerprint(source: Path, provider: str) -> dict[str, str]:
     fingerprint = {}
     names = (EXPORT_PLAN_FILENAME, MAP_FILENAME, PLACEHOLDERS_FILENAME)
+    if provider == ARGOS_LOCAL and source.name == "all_translations.txt":
+        names += (UI_TERMS_FILENAME,)
     if source.name == rpgm_core.TRANSLATIONS_FILENAME:
         plan = rpgm_core.VXACE_PLAN_FILENAME
         if not (source.parent / plan).is_file():
@@ -332,7 +335,7 @@ class _Progress:
             if _needs_translation(text):
                 first_line.setdefault(text, index)
                 occurrences[text] += 1
-        state = cls(source, scope, hashlib.sha256(original).hexdigest(), _export_fingerprint(source), lines, first_line, occurrences, provider=provider)
+        state = cls(source, scope, hashlib.sha256(original).hexdigest(), _export_fingerprint(source, provider), lines, first_line, occurrences, provider=provider)
         checkpoint = checkpoint_path_for(source, provider)
         if not checkpoint.exists():
             return state
@@ -432,8 +435,28 @@ class _Progress:
         return [text for text in self.first_line if text not in self.completed]
 
     def assert_current(self) -> None:
-        if hashlib.sha256(self.source.read_bytes()).hexdigest() != self.digest or _export_fingerprint(self.source) != self.fingerprint:
+        if hashlib.sha256(self.source.read_bytes()).hexdigest() != self.digest or _export_fingerprint(self.source, self.provider) != self.fingerprint:
             raise ValueError("O TXT ou o plano de exportação mudou durante a operação. Confira a exportação atual.")
+
+    def argos_ui_labels(self) -> dict[int, str]:
+        if UI_TERMS_FILENAME not in self.fingerprint:
+            return {}
+        entries = json.loads((self.source.parent / UI_TERMS_FILENAME).read_bytes())
+        if not isinstance(entries, dict):
+            raise ValueError("Metadados de rótulos Ren'Py inválidos. Exporte novamente.")
+        labels = {}
+        section = ""
+        for index, line in enumerate(self.lines):
+            text = line.rstrip("\r\n")
+            if HEADER_RE.fullmatch(text):
+                section = text.split()[1]
+            key = str(index)
+            if section and key in entries and (label := menu_label("screens.rpy", text)) is not None:
+                if entries[key] == [section, text, label]:
+                    labels[index] = label
+        if len(labels) != len(entries):
+            raise ValueError("Os rótulos Ren'Py não correspondem ao TXT original. Exporte novamente.")
+        return labels
 
     def finish(self) -> Path:
         self.assert_current()
@@ -441,9 +464,10 @@ class _Progress:
             raise ValueError("Ainda há falas pendentes.")
         output = output_path_for(self.source, self.provider)
         contents = []
-        for line in self.lines:
+        labels = self.argos_ui_labels()
+        for index, line in enumerate(self.lines):
             text = line.rstrip("\r\n")
-            contents.append(self.completed.get(text, text) + line[len(text):])
+            contents.append(labels.get(index, self.completed.get(text, text)) + line[len(text):])
         encoding = "utf-8" if self.source.name == rpgm_core.TRANSLATIONS_FILENAME else "utf-8-sig"
         _write_atomic(output, "".join(contents), encoding=encoding)
         checkpoint_path_for(self.source, self.provider).unlink(missing_ok=True)

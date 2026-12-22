@@ -446,22 +446,23 @@ def _update_memory(doc: ReviewDocument, normalized: dict[int, str]) -> list[str]
     conflict = core.translation_memory_identity_conflict(doc.project)
     if conflict:
         return ["Possível conflito de identidade: a memória não foi alterada."]
-    groups: dict[tuple[str, str | None], list[tuple[ReviewRow, str]]] = {}
+    groups: dict[tuple[str, str | None, bool], list[tuple[ReviewRow, str]]] = {}
     unresolved = 0
     for index, new in normalized.items():
         row = doc.rows[index]
         if row.speaker is None and row.block != "strings":
             unresolved += 1
             continue
-        groups.setdefault((row.protected_source, row.speaker), []).append((row, new))
+        ui_label = row.block == "strings" and not row.placeholders and core.menu_label(row.file, row.protected_source) is not None
+        groups.setdefault((row.protected_source, row.speaker, ui_label), []).append((row, new))
     memory = core._load_translation_memory(doc.project)
     entries = memory["entries"]
     skipped = updated = 0
     now = core._utc_now_iso()
-    for (source, speaker), edits in groups.items():
+    for (source, speaker, ui_label), edits in groups.items():
         row, value = edits[0]
-        source_hash = core._source_hash(source)
-        variants = core._speaker_variants(memory, source_hash)
+        source_hash = core._source_hash(source, ui_label=ui_label)
+        variants = {} if ui_label else core._speaker_variants(memory, source_hash)
         old = variants.get(speaker) if speaker else entries.get(source_hash)
         if (not speaker and variants) or len({(new, item.placeholders) for item, new in edits}) != 1 or (
                 old and (not isinstance(old, dict) or old.get("source") != source

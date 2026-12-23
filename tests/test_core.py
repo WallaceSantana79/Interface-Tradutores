@@ -82,11 +82,37 @@ class CoreWorkflowTests(unittest.TestCase):
             result = importar("renpy", project, self.workspace, txt, criar_backup=False)
             self.assertFalse(result.success, invalid)
             self.assertEqual(script.read_text(encoding="utf-8"), original)
-        txt.write_text(content.replace("Hello", 'Oi "voce"'), encoding="utf-8-sig")
+        txt.write_text(content.replace("Hello", 'Oi "voce'), encoding="utf-8-sig")
         result = importar("renpy", project, self.workspace, txt, criar_backup=False)
         self.assertTrue(result.success, result.message)
         self.assertTrue(result.report["files"][0]["warnings"])
-        self.assertIn(r'\"voce\"', script.read_text(encoding="utf-8-sig"))
+        self.assertIn(r'\"voce', script.read_text(encoding="utf-8-sig"))
+
+    def test_renpy_reimport_recovers_duplicated_quote_suffix_without_losing_modifiers(self) -> None:
+        project = self.root / "Quoted Game"
+        script = project / "game/tl/portuguese/script.rpy"
+        script.parent.mkdir(parents=True)
+        source = r'Hello \"friend\"!'
+        target = r'Oi \"amigo\"!'
+        modifiers = ' (mute=1) with hpunch2() nointeract id example # keep'
+        for tail in ('', r'amigo\"!"', r'friend\"!"'):
+            with self.subTest(tail=tail):
+                script.write_text(f'translate portuguese sample:\n    # e "{source}"\n    e "{target}"{tail}{modifiers}\n', encoding="utf-8")
+                from translator_core.renpy_core import _extract_text_slots
+                self.assertEqual(_extract_text_slots(script)[2], ["e"])
+                self.assertTrue(exportar("renpy", project, self.workspace, use_translation_memory=False).success)
+                txt = self.workspace / "renpy/all_translations.txt"
+                txt.write_text(txt.read_text(encoding="utf-8-sig").replace(source, target), encoding="utf-8-sig")
+                for _ in range(2):
+                    result = importar("renpy", project, self.workspace, txt, criar_backup=False)
+                    self.assertTrue(result.success, result.message)
+                    self.assertIn(f'    e "{target}"{modifiers}\n', script.read_text(encoding="utf-8-sig"))
+        malformed = f'translate portuguese sample:\n    # e "{source}"\n    e "{target}"unknown\n'
+        script.write_text(malformed, encoding="utf-8")
+        result = importar("renpy", project, self.workspace, txt, criar_backup=False)
+        self.assertFalse(result.success)
+        self.assertIn("trecho inesperado", result.message)
+        self.assertEqual(script.read_text(encoding="utf-8"), malformed)
 
     def test_renpy_memory_identity_detects_conflicting_executable(self) -> None:
         first = self.root / "Shared Game v0.4 pc"

@@ -17,6 +17,8 @@ from functools import partial
 from pathlib import Path
 
 from .models import JobResult
+from .renpy_core import _repair_translation_text
+from .rpgm_core import TRANSLATIONS_FILENAME as RPGM_TRANSLATIONS_FILENAME
 from .unofficial_translate import (
     ARGOS_LOCAL, GOOGLE_JSON, TOKEN_RE, TranslationCancelled, _CheckpointConflict,
     _Progress, _checkpoint_conflict, _validate_result, checkpoint_path_for,
@@ -169,10 +171,13 @@ def _translate_batch(
     translate_fragments: Callable[[list[str]], list[str]] | None = None,
     recovery_batch_size: int = BATCH_SIZE,
     protect_placeholder_boundaries: bool = True,
+    repair_renpy_text: bool = False,
 ) -> tuple[dict[str, str], int]:
     valid = {}
     fragments = {}
     for source, target in zip(sources, translate(sources), strict=True):
+        if repair_renpy_text:
+            target = _repair_translation_text(source, target)
         if _validated(source, target) and (not protect_placeholder_boundaries or _keeps_placeholder_boundaries(source, target)):
             valid[source] = target
         elif TOKEN_RE.search(source):
@@ -217,10 +222,12 @@ def _translate_argos_batches(
     sources: list[str],
     translate: Callable[[list[str]], list[str]],
     cancel: threading.Event | None,
+    *,
+    repair_renpy_text: bool = False,
 ) -> Iterator[tuple[dict[str, str], int]]:
     workers, _ = _worker_layout()
     batches = (sources[start:start + BATCH_SIZE] for start in range(0, len(sources), BATCH_SIZE))
-    run = partial(_translate_batch, translate=translate)
+    run = partial(_translate_batch, translate=translate, repair_renpy_text=repair_renpy_text)
     if workers == 1:
         for batch in batches:
             _check_cancel(cancel)
@@ -310,7 +317,9 @@ def translate_renpy_argos(config: ArgosTranslateConfig) -> JobResult:
         pending = state.pending()
         if pending:
             translate = _make_translator(config)
-            for results, count in _translate_argos_batches(pending, translate, config.cancel_event):
+            for results, count in _translate_argos_batches(
+                pending, translate, config.cancel_event, repair_renpy_text=source.name != RPGM_TRANSLATIONS_FILENAME,
+            ):
                 recovered += count
                 for text, result in results.items():
                     try:

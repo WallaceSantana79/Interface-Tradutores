@@ -148,6 +148,64 @@ class ArgosTests(unittest.TestCase):
         output = output_path_for(self.source, ARGOS_LOCAL)
         self.assertEqual(output.read_bytes().decode("utf-8-sig"), self.original.replace("Hello", "Olá").replace("Goodbye.", "Adeus."))
         self.assertEqual(checkpoint.read_bytes(), saved)
+
+    def test_renpy_argos_restores_matching_quote_escapes_without_retranslation(self):
+        source = r'\"Have fun at work!\"'
+        self.source.write_text(f"=== ARQUIVO_000 ===\n{source}\n\n", encoding="utf-8")
+        with patch("translator_core.argos_translate._make_translator") as make:
+            make.return_value.return_value = ['"Divirta-se no trabalho!"']
+            result = translate_renpy_argos(ArgosTranslateConfig(self.source, self.model))
+            self.assertTrue(result.success, result.message)
+            make.return_value.assert_called_once_with([source])
+        output = Path(result.generated_files[0]).read_text(encoding="utf-8-sig")
+        self.assertIn(r'\"Divirta-se no trabalho!\"', output)
+
+    def test_quote_escape_repair_leaves_ambiguous_quotes_unchanged(self):
+        from translator_core.renpy_core import _restore_matching_quote_escapes
+
+        for source, target in (("Hello", '"Oi"'), (r'\"Hello\"', '"Oi'),
+                               (r'\"Hello\"', 'Disse "oi"'), (r'\"Hello\"', '"Oi "aí"!"'),
+                               ("Hello", 'Disse " " e não ouviu'), ("Hello", 'Texto"colado"demais')):
+            with self.subTest(source=source, target=target):
+                self.assertEqual(_restore_matching_quote_escapes(source, target), target)
+
+    def test_quote_escape_repair_keeps_clear_pairs_without_changing_words(self):
+        from translator_core.renpy_core import _restore_matching_quote_escapes
+
+        for source, target, expected in (
+            ("Just say yes.", 'É só dizer "sim".', r'É só dizer \"sim\".'),
+            (r'He said \"yes\"', 'Ele disse "sim".', r'Ele disse \"sim\".'),
+            ("Say yes or no.", 'Diga "sim" ou "não".', r'Diga \"sim\" ou \"não\".'),
+        ):
+            with self.subTest(source=source, target=target):
+                self.assertEqual(_restore_matching_quote_escapes(source, target), expected)
+                self.assertEqual(_restore_matching_quote_escapes(source, expected), expected)
+
+    def test_renpy_repairs_clear_lost_breaks_and_malformed_quotes(self):
+        from translator_core.renpy_core import _repair_translation_text
+
+        for source, target, expected in (
+            (r'\nCopied.', 'Copiado.', r'\nCopiado.'),
+            (r'That is done. \nNext step.', 'Terminei. Próximo passo.', r'Terminei. \nPróximo passo.'),
+            (r'\"And one more thing.', '"E mais uma coisa."', r'\"E mais uma coisa.'),
+            (r'...\"second opinion\", first.', '...segunda opinião", primeiro.', r'...\"segunda opinião\", primeiro.'),
+            (r'That is done. \nNext step.', 'Terminei. Muito bem. Próximo passo.', 'Terminei. Muito bem. Próximo passo.'),
+            (r'Left\t \nRight', 'Esquerda direita', 'Esquerda direita'),
+            (r'He said \"hi\".', 'Ele disse "oi.', 'Ele disse "oi.'),
+        ):
+            with self.subTest(source=source, target=target):
+                self.assertEqual(_repair_translation_text(source, target), expected)
+                self.assertEqual(_repair_translation_text(source, expected), expected)
+
+    def test_renpy_argos_applies_break_repair_before_accepting_batch(self):
+        source = r'\nDone.'
+        self.source.write_text(f"=== ARQUIVO_000 ===\n{source}\n\n", encoding="utf-8")
+        with patch("translator_core.argos_translate._make_translator") as make:
+            make.return_value.return_value = ["Concluído."]
+            result = translate_renpy_argos(ArgosTranslateConfig(self.source, self.model))
+            self.assertTrue(result.success, result.message)
+            make.return_value.assert_called_once_with([source])
+        self.assertIn(r'\nConcluído.', Path(result.generated_files[0]).read_text(encoding="utf-8-sig"))
         self.assertFalse(output_path_for(self.source).exists())
 
     def test_conflicting_google_scope_is_not_reused(self):

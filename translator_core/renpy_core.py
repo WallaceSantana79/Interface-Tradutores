@@ -52,6 +52,13 @@ _TECHNICAL_ASSET_REF_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _TRANSLATE_BLOCK = re.compile(r"translate\s+(\w+)\s+(\w+):\s*(?:#.*)?$")
+_PLACEHOLDER_CODE = re.compile(r"\[PLACEHOLDER_\d+\]")
+_QUOTE_ESCAPE = re.compile(r'\\[\\"]')
+_TEXT_ESCAPE = re.compile(r'\\[nrt"\\]')
+_SENTENCE_GAP = re.compile(r'(?<=[.!?]) +(?=[^\W\d_])')
+_QUOTED_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
+_SAY_SUFFIX_START = re.compile(r"\s*(?:$|#|\(|(?:with|id|nointeract)\b)")
+MEMORY_FALLBACK_NOTICE = "A tradução da memória está inválida; o texto original será mantido nesta importação."
 _SPEAKER_PREFIX = re.compile(r"([\w.]+)(?:\s+(?:@\s*)?[\w.]+)*")
 _NON_SPEAKERS = {
     "show", "hide", "scene", "jump", "call", "return", "python", "play",
@@ -309,10 +316,9 @@ def _memory_entry_for_source(
         entry = memory["entries"].get(source_hash)
     if not isinstance(entry, dict):
         return None
-    if entry.get("source") != source_text:
+    if entry.get("source") != source_text or entry.get("placeholders") != placeholders:
         return None
-    translation = entry.get("translation")
-    if not isinstance(translation, str):
+    if not _valid_memory_translation(source_text, entry.get("translation"), placeholders):
         return None
     return entry
 
@@ -463,9 +469,14 @@ def _extract_text_slots(caminho: Path, *, ui_labels: dict[int, str] | None = Non
                     ):
                         following += 1
                     target = linhas[following] if following < len(linhas) else ""
-                    if (target.partition('"')[0].strip() != prefix or len(extract_all_quoted_text(target)) != 1
+                    if (target.partition('"')[0].strip() != prefix
                             or len(linha) - len(stripped) != len(target) - len(target.lstrip())):
                         speaker = None
+                    elif len(extract_all_quoted_text(target)) != 1:
+                        try:
+                            _renpy_say_suffix(target, linha, require_duplicate=True)
+                        except ValueError:
+                            speaker = None
             for quoted in matches:
                 protegido, phs = proteger_placeholders(quoted)
                 textos.append(protegido)
@@ -577,6 +588,85 @@ def corrigir_aspas(text: str) -> str:
     return text
 
 
+def _restore_matching_quote_escapes(source: str, translation: str) -> str:
+    if '"' not in translation:
+        return translation
+    escaped = _escape_renpy_inner_quotes(translation)
+    if escaped == translation:
+        return translation
+    quote = r'\"'
+    expected = _QUOTE_ESCAPE.findall(source).count(quote)
+    # Keep the existing repair for quotes still enclosing the same edges.
+    if (expected and expected % 2 == 0 and _QUOTE_ESCAPE.findall(escaped).count(quote) == expected
+            and source.startswith(quote) == escaped.startswith(quote)
+            and source.endswith(quote) == escaped.endswith(quote)):
+        return escaped
+    matches = [match for match in _QUOTE_ESCAPE.finditer(escaped) if match[0] == quote]
+    if len(matches) % 2 or (expected and len(matches) != expected):
+        return translation
+    if ((not expected and escaped.startswith(quote) and escaped.endswith(quote))
+            or (source.startswith(quote) and source.endswith(quote)
+                and not (escaped.startswith(quote) and escaped.endswith(quote)))):
+        return translation
+    for opening, closing in zip(matches[::2], matches[1::2]):
+        inside = escaped[opening.end():closing.start()]
+        before = escaped[opening.start() - 1:opening.start()] if opening.start() else ""
+        after = escaped[closing.end():closing.end() + 1]
+        if (not inside.strip() or inside != inside.strip() or not any(char.isalnum() for char in inside)
+                or before.isalnum() or before == "_" or after.isalnum() or after == "_"):
+            return translation
+    if matches:
+        return escaped
+    return translation
+
+
+def _restore_missing_line_break(source: str, translation: str) -> str:
+    # Do not infer a position if other escapes changed or there are several breaks.
+    source_codes = Counter(token for token in _TEXT_ESCAPE.findall(source) if token != r'\"')
+    target_codes = Counter(token for token in _TEXT_ESCAPE.findall(translation) if token != r'\"')
+    if source_codes != target_codes + Counter({r'\n': 1}) or source_codes[r'\n'] != 1:
+        return translation
+    if source.startswith(r'\n'):
+        return r'\n' + translation
+    if source.endswith(r'\n'):
+        return translation + r'\n'
+    before, after = source.split(r'\n', 1)
+    if not before.rstrip().endswith(('.', '!', '?')) or not after.lstrip()[:1].isupper():
+        return translation
+    source_gaps = [match for match in _SENTENCE_GAP.finditer(source.replace(r'\n', ' '))
+                   if match.string[match.end()].isupper()]
+    gaps = [match for match in _SENTENCE_GAP.finditer(translation) if translation[match.end()].isupper()]
+    if len(source_gaps) != 1 or len(gaps) != 1:
+        return translation
+    start, end = gaps[0].span()
+    separator = before[len(before.rstrip()):] + r'\n' + after[:len(after) - len(after.lstrip())]
+    return translation[:start] + separator + translation[end:]
+
+
+def _repair_translation_text(source: str, translation: str) -> str:
+    if not translation.strip() or ('"' not in translation and r'\n' not in source):
+        return translation
+    quote = r'\"'
+    source_quotes = _TEXT_ESCAPE.findall(source).count(quote)
+    if '"' in translation and source_quotes:
+        escaped = _escape_renpy_inner_quotes(translation)
+        translated_quotes = _TEXT_ESCAPE.findall(escaped).count(quote)
+        if (translation.endswith('"') and not translation.endswith(quote) and not source.endswith(quote)
+                and translated_quotes == source_quotes + 1):
+            candidate = _escape_renpy_inner_quotes(translation[:-1])
+            if (source.startswith(quote) == candidate.startswith(quote)
+                    and not candidate.endswith(quote)
+                    and _TEXT_ESCAPE.findall(candidate).count(quote) == source_quotes):
+                translation = candidate
+        elif (source.startswith('...' + quote) and source_quotes == 2 and translated_quotes == 1
+              and translation.startswith('...') and not translation.startswith(('..."', '...' + quote))):
+            closing = escaped.find(quote, 3)
+            if closing > 3 and escaped[3:closing].strip() == escaped[3:closing] and escaped[closing + 2:closing + 3] in {',', '.', '!', '?', ':', ';'}:
+                translation = escaped[:3] + quote + escaped[3:]
+    translation = _restore_matching_quote_escapes(source, translation)
+    return _restore_missing_line_break(source, translation) if r'\n' in source else translation
+
+
 def _validate_translation_fragment(translation: str, placeholders: list[str]) -> list[str]:
     """Validate only the generated string, not arbitrary pre-existing Ren'Py code."""
     if any(ord(char) < 32 or ord(char) == 127 for char in translation):
@@ -597,6 +687,44 @@ def _validate_translation_fragment(translation: str, placeholders: list[str]) ->
     if _escape_renpy_inner_quotes(translation) != translation:
         notices.append("aspas internas foram escapadas automaticamente; confira o contexto")
     return notices
+
+
+def _valid_memory_translation(source: str, translation: object, placeholders: list[str]) -> bool:
+    if not isinstance(translation, str) or not translation.strip():
+        return False
+    if Counter(_PLACEHOLDER_CODE.findall(source)) != Counter(_PLACEHOLDER_CODE.findall(translation)):
+        return False
+    try:
+        _validate_translation_fragment(translation, placeholders)
+    except ValueError:
+        return False
+    return True
+
+
+def _invalid_plan_memory(item: dict) -> bool:
+    return item.get("status") == "memory" and not _valid_memory_translation(
+        str(item.get("source") or ""), item.get("translation"), item.get("placeholders") or [],
+    )
+
+
+def _renpy_say_suffix(line: str, original: str, *, require_duplicate: bool = False) -> str:
+    current = _QUOTED_LITERAL.search(line)
+    if current is None:
+        raise ValueError("Não encontrei uma fala entre aspas para substituir.")
+    suffix = line[current.end():].rstrip("\r\n")
+    # Earlier imports appended the remainder after the first escaped quote.
+    for candidate in (current, _QUOTED_LITERAL.search(original)):
+        if candidate is None:
+            continue
+        literal = candidate[0]
+        first_escape = next((match for match in _QUOTE_ESCAPE.finditer(literal) if match[0] == r'\"'), None)
+        if first_escape is not None:
+            duplicate = literal[first_escape.end():]
+            if duplicate != '"' and suffix.startswith(duplicate) and _SAY_SUFFIX_START.match(suffix[len(duplicate):]):
+                return suffix[len(duplicate):]
+    if require_duplicate or not _SAY_SUFFIX_START.match(suffix):
+        raise ValueError("Há um trecho inesperado depois do fechamento das aspas da fala.")
+    return suffix
 
 
 def reintegrar(path: Path, traducoes: list[str], ph_map: list[list[str]], log: TextIO, *,
@@ -731,20 +859,14 @@ def reintegrar(path: Path, traducoes: list[str], ph_map: list[list[str]], log: T
                         if "[PLACEHOLDER_" in tr:
                             log.write(f"[FALHA DE TAG] {name} | Cmd | idx {idx}\n")
 
-                        next_strip = next_line.strip()
-                        if next_strip.startswith('"'):
-                            new_lines.append(f'{indent}{cmd} "{tr}"\n')
-                        else:
-                            mc = re.match(
-                                r'^(?P<ind>\s*)(?P<cmd2>[^"]+?)\s*".*?"(?P<suf>.*)$',
-                                next_line,
-                            )
-                            if mc and mc.group("cmd2").strip() == cmd:
-                                ind2 = mc.group("ind")
-                                suf = mc.group("suf")
-                                new_lines.append(f'{ind2}{cmd} "{tr}"{suf}\n')
-                            else:
-                                new_lines.append(f'{indent}{cmd} "{tr}"\n')
+                        quote_start = next_line.find('"')
+                        suffix = ""
+                        if quote_start >= 0 and next_line[:quote_start].strip() == cmd:
+                            try:
+                                suffix = _renpy_say_suffix(next_line, line)
+                            except ValueError as exc:
+                                raise ValueError(f"{name}, linha {j + 1}: {exc}") from exc
+                        new_lines.append(f'{indent}{cmd} "{tr}"{suffix}\n')
 
                         log.write(f"[OK] {name} - cmd idx {idx}\n")
                         idx += 1
@@ -1034,10 +1156,7 @@ def _build_full_translations_from_plan(
             if status == "skip":
                 translation = str(item.get("source") or "")
             elif status == "memory":
-                translation = item.get("translation")
-                if not isinstance(translation, str):
-                    translation = str(item.get("source") or "")
-                    warnings.append(f"Chave {key}: item reaproveitado sem tradução; usando texto original.")
+                translation = str(item.get("source") or "") if _invalid_plan_memory(item) else item["translation"]
             else:
                 if new_cursor >= len(new_translations):
                     translation = str(item.get("source") or "")
@@ -1046,7 +1165,7 @@ def _build_full_translations_from_plan(
                     translation = new_translations[new_cursor]
                 new_cursor += 1
 
-            full_translations[key].append(translation)
+            full_translations[key].append(_repair_translation_text(str(item.get("source") or ""), translation))
             full_placeholders[key].append(clean_placeholders)
 
         if new_cursor < len(new_translations):
@@ -1080,7 +1199,7 @@ def _update_translation_memory_from_import(
             if not isinstance(item, dict) or idx >= len(translations):
                 continue
             source = str(item.get("source") or "")
-            if not source:
+            if not source or _invalid_plan_memory(item):
                 continue
             ui_label = item.get("ui_label") is True
             if ui_label and preserves_date(relpath, source, item.get("placeholders") or []):
@@ -1204,9 +1323,13 @@ def importar_renpy(
                 if len(sources) != len(t_map[chave]) or source_placeholders != p_map[chave]:
                     raise ValueError(f"Estrutura ou placeholders de {mapa_arquivos[chave]} não correspondem à exportação.")
                 file_warnings: list[str] = []
+                invalid_memory = {index for index, item in enumerate(items) if _invalid_plan_memory(item)}
+                file_warnings.extend(f"{mapa_arquivos[chave]}, item {index + 1}: {MEMORY_FALLBACK_NOTICE}"
+                                     for index in sorted(invalid_memory))
                 for index, (source, translation) in enumerate(zip(sources, t_map[chave])):
-                    pattern = r"\[PLACEHOLDER_\d+\]"
-                    if Counter(re.findall(pattern, source)) != Counter(re.findall(pattern, translation)):
+                    if plan is None:
+                        translation = t_map[chave][index] = _repair_translation_text(source, translation)
+                    if Counter(_PLACEHOLDER_CODE.findall(source)) != Counter(_PLACEHOLDER_CODE.findall(translation)):
                         raise ValueError(f"Placeholders alterados em {mapa_arquivos[chave]}, item {index + 1}.")
                     try:
                         notices = _validate_translation_fragment(translation, p_map[chave][index])
@@ -1241,8 +1364,9 @@ def importar_renpy(
                         log.write(f"[ERRO] {mapa_arquivos[chave]}: {len(missing)} índice(s) ausente(s) {missing[:20]}; "
                                   f"{len(extra)} inesperado(s) {extra[:20]} (índices começam em 0).\n")
                         raise ValueError(f"Nem todas as falas de {mapa_arquivos[chave]} puderam ser aplicadas; consulte o log.")
-                reused = sum(1 for index in applied_indices if index < len(items) and items[index].get("status") == "memory")
-                file_reports.append({"path": mapa_arquivos[chave], "applied": len(applied_indices), "reused": reused if plan is not None else None, "warnings": file_warnings})
+                reused = sum(1 for index in applied_indices - invalid_memory if index < len(items) and items[index].get("status") == "memory")
+                file_reports.append({"path": mapa_arquivos[chave], "applied": len(applied_indices), "reused": reused if plan is not None else None,
+                                     "memory_fallbacks": len(invalid_memory), "warnings": file_warnings})
             if criar_backup and targets:
                 backup_dir = create_backup_snapshot("renpy", project, workspace, targets)
             for full, _temporary, original_hash in staged:
@@ -1270,6 +1394,9 @@ def importar_renpy(
             warnings.append(f"Não foi possível atualizar a memória Ren'Py: {exc}")
 
     message = "Importação Ren'Py concluída."
+    fallback_count = sum(entry["memory_fallbacks"] for entry in file_reports)
+    if fallback_count:
+        message += f" {fallback_count} entrada(s) da memória inválida(s) ficaram no idioma original. Exporte novamente com a memória ligada para traduzi-las."
     if backup_dir:
         message += f" Backup criado em: {backup_dir}"
     if memory_path:

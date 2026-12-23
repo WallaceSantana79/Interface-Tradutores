@@ -21,6 +21,17 @@ PLAN = (
 
 
 class RenpyEditorTests(unittest.TestCase):
+    def test_review_only_flags_unchanged_text_when_there_is_text_to_translate(self):
+        for file, source, warns in (
+            ("script.rpy", "{image=some_long_path.png}", False),
+            ("common.rpy", "{#file_time}%A, %B %d %Y, %H:%M", False),
+            ("script.rpy", "This text needs translation.", True),
+        ):
+            protected, tags = editor.core.proteger_placeholders(source)
+            row = editor.ReviewRow(file, 1, source, source, protected_source=protected, placeholders=tuple(tags), block="strings")
+            with self.subTest(source=source):
+                self.assertEqual(any(issue.reason == "Texto igual ao original." for issue in editor.row_issues(row, 0, source)), warns)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -95,6 +106,54 @@ class RenpyEditorTests(unittest.TestCase):
         self.assertTrue(doc.issues[0].blocking)
         self.assertTrue(all(row.target is None for row in doc.rows))
 
+    def test_bad_memory_is_exported_again_and_saved_plan_preserves_original_only_for_bad_slots(self):
+        core = editor.core
+        self.script.write_text('translate portuguese sample:\n    # e "{i}Hi{/i}"\n    e ""\n'
+                               '    # e "[name]"\n    e ""\n    # e "Bye"\n    e ""\n', encoding="utf-8")
+        source, tags = core.proteger_placeholders("{i}Hi{/i}")
+        collision, other_tags = core.proteger_placeholders("[name]")
+        bad = {"source": source, "placeholders": tags, "translation": "[PLACEHOLDER_0]Oi"}
+        wrong_tags = {"source": collision, "placeholders": ["[other]"], "translation": collision}
+        memory_path = core._save_translation_memory(self.project, {"entries": {
+            core._source_hash(source): bad, core._source_hash(collision): wrong_tags,
+        }})
+        self.assertTrue(exportar("renpy", self.project, self.workspace).success)
+        txt = self.renpy / "all_translations.txt"
+        lines = core.carregar_traducoes_global(txt)["ARQUIVO_000"]
+        self.assertEqual(lines, [source, collision, "Bye"])
+
+        # Recreate a plan made before the export started rejecting invalid memory entries.
+        plan_path = self.renpy / core.EXPORT_PLAN_FILENAME
+        plan = json.loads(plan_path.read_bytes())
+        items = plan["files"][0]["items"]
+        items[0].update(status="memory", translation=bad["translation"])
+        items[1]["new_index"], items[2]["new_index"] = 0, 1
+        plan_path.write_text(json.dumps(plan), encoding="utf-8")
+        txt.write_text(f"=== ARQUIVO_000 ===\n{collision}\n\nBye\n\n", encoding="utf-8")
+        translated = self.renpy / "translated.txt"
+        translated.write_text("=== ARQUIVO_000 ===\nsem marcador\n\nAdeus\n\n", encoding="utf-8")
+        before = self.script.read_bytes()
+        blocked = importar("renpy", self.project, self.workspace, translated, criar_backup=False)
+        self.assertFalse(blocked.success)
+        self.assertIn("Placeholders alterados", blocked.message)
+        self.assertEqual(self.script.read_bytes(), before)
+
+        translated.write_text(f"=== ARQUIVO_000 ===\n{collision}\n\nAdeus\n\n", encoding="utf-8")
+        doc = editor.load_txt(self.project, "portuguese", self.renpy, translated)
+        self.assertEqual(doc.rows[0].translation, "{i}Hi{/i}")
+        self.assertTrue(any(issue.row == 0 and not issue.blocking and issue.reason == core.MEMORY_FALLBACK_NOTICE
+                            for issue in doc.issues))
+        result = importar("renpy", self.project, self.workspace, translated, criar_backup=False)
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(result.report["files"][0]["memory_fallbacks"], 1)
+        self.assertEqual(result.report["files"][0]["reused"], 0)
+        self.assertIn(core.MEMORY_FALLBACK_NOTICE, Path(result.log_file).read_text(encoding="utf-8"))
+        self.assertIn('    e "{i}Hi{/i}"', self.script.read_text(encoding="utf-8-sig"))
+        self.assertIn('    e "Adeus"', self.script.read_text(encoding="utf-8-sig"))
+        self.assertEqual(json.loads(memory_path.read_bytes())["entries"][core._source_hash(source)], bad)
+        self.assertTrue(exportar("renpy", self.project, self.workspace).success)
+        self.assertEqual(core.carregar_traducoes_global(txt)["ARQUIVO_000"], [source])
+
     def test_memory_is_optional_and_reused_rows_are_read_only_in_txt(self):
         doc = editor.load_game(self.project, "portuguese")
         editor.save_review(doc, {0: "[player_name]. Correção."}, self.renpy, update_memory=True)
@@ -107,6 +166,41 @@ class RenpyEditorTests(unittest.TestCase):
         self.assertIsNotNone(review.rows[2].target)
         self.assertTrue(importar("renpy", self.project, self.workspace, txt, criar_backup=False).success)
         self.assertIn("[player_name]. Correção.", self.script.read_text(encoding="utf-8-sig"))
+
+    def test_old_memory_with_matching_unescaped_quotes_is_repaired_in_review_and_import(self):
+        core = editor.core
+        source = r'\"Have fun at work!\"'
+        wrapped = r'\"Divirta-se no trabalho!\"'
+        self.script.write_text(f'translate portuguese quoted:\n    # e "{source}"\n    e ""\n', encoding="utf-8")
+        memory_path = core._save_translation_memory(self.project, {"entries": {core._source_hash(source): {
+            "source": source, "placeholders": [], "translation": '"Divirta-se no trabalho!"',
+        }}})
+        self.assertTrue(exportar("renpy", self.project, self.workspace).success)
+        txt = self.renpy / "all_translations.txt"
+        doc = editor.load_txt(self.project, "portuguese", self.renpy, txt)
+        self.assertEqual(doc.rows[0].translation, wrapped)
+        self.assertFalse(any("Aspas internas" in issue.reason for issue in doc.warnings()))
+        result = importar("renpy", self.project, self.workspace, txt, criar_backup=False)
+        self.assertTrue(result.success, result.message)
+        self.assertFalse(any("aspas internas" in warning for warning in result.warnings))
+        self.assertIn(f'    e "{wrapped}"', self.script.read_text(encoding="utf-8-sig"))
+        self.assertEqual(json.loads(memory_path.read_bytes())["entries"][core._source_hash(source)]["translation"], wrapped)
+
+    def test_old_memory_with_missing_line_break_is_repaired_on_disk(self):
+        core = editor.core
+        source = r'Done. \nNext step.'
+        repaired = r'Terminei. \nPróximo passo.'
+        self.script.write_text(f'translate portuguese broken:\n    # e "{source}"\n    e ""\n', encoding="utf-8")
+        memory = core._save_translation_memory(self.project, {"entries": {core._source_hash(source): {
+            "source": source, "placeholders": [], "translation": 'Terminei. Próximo passo.',
+        }}})
+        self.assertTrue(exportar("renpy", self.project, self.workspace).success)
+        txt = self.renpy / "all_translations.txt"
+        doc = editor.load_txt(self.project, "portuguese", self.renpy, txt)
+        self.assertEqual(doc.rows[0].translation, repaired)
+        self.assertTrue(importar("renpy", self.project, self.workspace, txt, criar_backup=False).success)
+        self.assertIn(f'    e "{repaired}"', self.script.read_text(encoding="utf-8-sig"))
+        self.assertEqual(json.loads(memory.read_bytes())["entries"][core._source_hash(source)]["translation"], repaired)
 
     def test_speaker_corrections_reuse_only_matching_character_and_game(self):
         source = "I'm tired."

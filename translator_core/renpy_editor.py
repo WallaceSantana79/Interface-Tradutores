@@ -291,6 +291,10 @@ def load_txt(project: Path, language: str, workspace: Path, txt: Path) -> Review
             target = None
             txt_line = None
             value = item.get("translation", "") if kind == "memory" else ""
+            if core._invalid_plan_memory(item):
+                value = protected
+                reason = core.MEMORY_FALLBACK_NOTICE
+                doc.issues.append(ReviewIssue(file, reason, len(doc.rows), identity=(file, len(doc.rows), reason, protected)))
             if kind != "memory":
                 if len(segments) == expected:
                     a, b = segments[cursor]
@@ -299,6 +303,7 @@ def load_txt(project: Path, language: str, workspace: Path, txt: Path) -> Review
                     target = txt
                     txt_line = bisect_right(line_starts, a) + 1
                 cursor += 1
+            value = core._repair_translation_text(protected, value)
             doc.rows.append(ReviewRow(file, line, original, core.restaurar_placeholders(value, ph), target,
                                       span, txt_line, protected, ph, row.block if row else "", row.speaker if row else None))
     return doc
@@ -344,7 +349,11 @@ def row_issues(row: ReviewRow, index: int, text: str) -> list[ReviewIssue]:
             reasons.append((str(exc), row.txt_line is not None))
     elif source:
         reasons.append(("Tradução vazia.", row.txt_line is not None))
-    if len(source) >= 20 and source.casefold() == value.casefold():
+    visible_source = _CODES.sub("", row.protected_source or source)
+    visible_source = _ESCAPES.sub("", visible_source)
+    if (len(source) >= 20 and source.casefold() == value.casefold()
+            and any(char.isalpha() for char in visible_source)
+            and not (row.block == "strings" and core.preserves_date(row.file, row.protected_source, row.placeholders))):
         reasons.append(("Texto igual ao original.", False))
     if len(source) >= 20 and len(value) > len(source) + 10 and value.casefold().endswith(source.casefold()):
         reasons.append(("Possível original repetido no final.", False))

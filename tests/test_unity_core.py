@@ -10,6 +10,9 @@ from unittest.mock import patch
 
 from translator_core.orchestrator import exportar, importar, pre_validar_importacao
 from translator_core.unity_core import (
+    _collect_bundle_localized_targets,
+    _load_delimited_targets,
+    _load_json_targets,
     _patch_catalog_crc_for_bundle,
     clear_unity_selected_table_for_project,
     detectar_tabelas_idioma_unity,
@@ -28,6 +31,31 @@ class UnityCoreTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_official_title_fields_are_not_translation_targets(self) -> None:
+        json_path = self.root / "strings.json"
+        json_path.write_text(json.dumps({
+            "productName": "Original title", "applicationName": {"en": "Original title"},
+            "quest": {"title": "Find the keys"}, "dialogue": "Original title",
+        }), encoding="utf-8")
+        loaded = _load_json_targets(json_path)
+        self.assertEqual([target.protected_text for target in loaded.targets], ["Find the keys", "Original title"])
+        loaded.targets[0].apply("Encontre as chaves")
+        self.assertEqual(loaded.data["quest"]["title"], "Encontre as chaves")
+        self.assertEqual(loaded.data["productName"], "Original title")
+
+        csv_path = self.root / "strings.csv"
+        csv_path.write_text("Game Title,Original title\nmenu,Start game\n", encoding="utf-8")
+        loaded = _load_delimited_targets(csv_path, forced_delimiter=",")
+        self.assertEqual([target.protected_text for target in loaded.targets], ["menu", "Start game"])
+        csv_path.write_text("Description,Game Title\nStart game,Original title\n", encoding="utf-8")
+        loaded = _load_delimited_targets(csv_path, forced_delimiter=",")
+        self.assertEqual([target.protected_text for target in loaded.targets], ["Description", "Start game"])
+        targets = _collect_bundle_localized_targets({"m_TableData": [
+            {"m_Key": "Game_Title", "m_Localized": "Original title"},
+            {"m_Key": "Start", "m_Localized": "Start game"},
+        ]})
+        self.assertEqual([target.protected_text for target in targets], ["Start game"])
 
     def test_detect_unity_language_tables_with_known_and_unknown(self) -> None:
         project = self.root / "UnityTables"

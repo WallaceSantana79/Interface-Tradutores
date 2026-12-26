@@ -12,6 +12,7 @@ from typing import Any, Callable, TextIO
 
 from .models import JobResult
 from . import rpgm_memory
+from .title_policy import is_game_title_key
 from .utils import create_backup_snapshot, ensure_directory
 
 IGNORAR_ARQUIVOS = ["System.json", "Tilesets.json", "Animations.json"]
@@ -910,7 +911,7 @@ def _resolve_effective_key_name(key_name: str | int | None, path: tuple[Any, ...
 
 
 def _is_human_text_key(key_name: str | None) -> bool:
-    if not key_name:
+    if not key_name or is_game_title_key(key_name):
         return False
     if _is_probably_asset_key(key_name):
         return False
@@ -1031,6 +1032,8 @@ def _add_value_target(
     context: tuple | None = None,
     choice: tuple = (),
 ) -> None:
+    if is_game_title_key(key):
+        return
     if isinstance(container, dict):
         value = container.get(key)
     elif isinstance(container, list) and isinstance(key, int) and 0 <= key < len(container):
@@ -1434,6 +1437,8 @@ def _collect_generic_targets(
     script_source_paths: set[tuple[Any, ...]],
 ) -> None:
     def walk(node: Any, *, parent: Any, key: Any, path: tuple[Any, ...]) -> None:
+        if is_game_title_key(key):
+            return
         if isinstance(node, dict):
             for child_key, child_value in node.items():
                 walk(child_value, parent=node, key=child_key, path=(*path, child_key))

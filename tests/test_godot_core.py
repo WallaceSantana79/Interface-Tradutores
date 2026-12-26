@@ -31,6 +31,7 @@ def project_fixture(root):
     header = godot._HEADER.pack(b'GDPC', 4, 4, 7, 2, 2, 112, 0).ljust(112, b'\0')
     godot._write_pack(project / 'Game.pck', header, {
         'menu.gdc': script(godot._MENU), 'intro.gdc': script(['Hello %s.\nNext.'] + ['Go.'] * 5), 'data.bin': b'other',
+        'project.binary': b'config/name=Original game title',
     })
     return project
 
@@ -68,6 +69,7 @@ class GodotWorkflowTests(unittest.TestCase):
             self.assertTrue(result.success, result.message)
             plan = godot.read_plan(project, workspace / 'godot')
             source = Path(result.generated_files[0]).read_text(encoding='utf-8-sig')
+            self.assertNotIn('Original game title', source)
             lines = godot.read_translation(plan, source)
             self.assertEqual(lines['ARQUIVO_001'][0], 'Hello [PLACEHOLDER_0].[PLACEHOLDER_1]Next.')
             lines['ARQUIVO_000'][0] = 'Novo jogo'
@@ -82,6 +84,7 @@ class GodotWorkflowTests(unittest.TestCase):
             _, files, _ = godot._read_pack(copy / 'Game.pck')
             self.assertEqual(godot.Script.read(files['intro.gdc']).strings[0][2], 'Oi %s.\nDepois.')
             self.assertEqual(files['data.bin'], b'other')
+            self.assertEqual(files['project.binary'], b'config/name=Original game title')
             self.assertEqual(godot.read_plan(project, copy), plan)
             self.assertEqual(godot.read_translation(plan, (copy / godot.REVIEW_FILENAME).read_text(encoding='utf-8-sig')), lines)
             txt.write_text(txt.read_text(encoding='utf-8-sig').replace('[PLACEHOLDER_0].[PLACEHOLDER_1]', '[PLACEHOLDER_1].[PLACEHOLDER_0]'), encoding='utf-8')
@@ -92,18 +95,36 @@ class GodotWorkflowTests(unittest.TestCase):
 
         files = {'menu.gdc': script(godot._MENU), 'intro.gdc': script(['A', 'B', 'C', 'D', 'E', 'F']),
                  'controls.gdc': script(['test identifier', 'Move left'])}
-        with patch.object(godot, '_COLLECTOR_TEXT', {'controls.gdc': (1,)}):
+        with patch.object(godot, '_COLLECTOR_TEXT', {'controls.gdc': (1,)}), patch.object(godot, '_COLLECTOR_MORE_TEXT', {}):
             basic = godot._collect(files, 'a different build')
             expanded = godot._collect(files, godot._COLLECTOR_011)
         self.assertNotIn('controls.gdc', basic)
         self.assertEqual([row['source'] for row in expanded['controls.gdc']], ['Move left'])
         self.assertEqual(expanded['intro.gdc'], basic['intro.gdc'])
 
+    def test_review_context_stops_at_resource_boundary_and_layout_tokens_are_required(self):
+        from translator_core import godot_editor
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd() / '.tmp_tests') as tmp:
+            root = Path(tmp)
+            project = project_fixture(root)
+            result = exportar('godot', project, root / 'work')
+            txt = Path(result.generated_files[0])
+            doc = godot_editor.load_txt(project, txt.parent, txt)
+            self.assertEqual(doc.neighbors(4), (None, None))
+            self.assertEqual(doc.neighbors(5), (None, 6))
+            self.assertEqual(doc.neighbors(10), (9, None))
+            self.assertEqual(doc.rows[5].txt_line, 13)
+            row = godot._text_entry('Find|the gate.', protect_layout=True)
+            self.assertEqual(godot.validate_row(row, 'Encontre[PLACEHOLDER_0]o portão.'), 'Encontre|o portão.')
+            with self.assertRaises(ValueError):
+                godot.validate_row(row, 'Encontre o portão.')
+
     def test_godot_widgets_and_review_are_engine_specific(self):
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
         try:
             from PySide6.QtCore import QSettings
-            from PySide6.QtWidgets import QApplication
+            from PySide6.QtWidgets import QApplication, QMessageBox
             from qt_preview import MainWindow, PAGE_GODOT_REVIEW, PAGE_MEMORY, PAGE_REVIEW, PAGE_RPGM_REVIEW, ARGOS_LOCAL
             from translator_core.models import JobResult
         except ImportError as exc:
@@ -133,20 +154,30 @@ class GodotWorkflowTests(unittest.TestCase):
                     output = window.godot_workspace() / 'argos.txt'
                     output.write_bytes(Path(result.generated_files[0]).read_bytes())
                     window.automatic_flow = True
-                    with patch.object(window, 'start_import') as importing:
+                    with patch.object(window, 'start_import') as importing, patch('qt_preview.QMessageBox.question', return_value=QMessageBox.No):
                         window.local_translation_complete(JobResult(True, 'ok', generated_files=[str(output)]))
                         importing.assert_not_called()
+                    self.assertNotEqual(window.stack.currentIndex(), PAGE_GODOT_REVIEW)
+                    window.automatic_flow = True
+                    with patch.object(window, 'start_import') as importing, patch('qt_preview.QMessageBox.question', return_value=QMessageBox.Yes):
+                        window.local_translation_complete(JobResult(True, 'ok', generated_files=[str(output)]))
+                        app.processEvents()
+                        importing.assert_called_once()
+                    window.show_page(PAGE_GODOT_REVIEW)
                     self.assertEqual(window.stack.currentIndex(), PAGE_GODOT_REVIEW)
                     self.assertEqual(window.godot_review.original.toPlainText(), 'New Game')
                     window.godot_review.search.setText('^New Game$')
                     window.godot_review.regex.setChecked(True)
-                    self.assertEqual(sum(not window.godot_review.table.isRowHidden(i) for i in range(window.godot_review.table.rowCount())), 1)
+                    window.godot_review.update_filter()
+                    self.assertEqual(window.godot_review.proxy.rowCount(), 1)
                     window.godot_review.translation.setPlainText('')
-                    window.godot_review.only_issues.setChecked(True)
-                    self.assertEqual(window.godot_review.invalid, {0})
+                    window.godot_review.refresh_issues()
+                    window.godot_review.only_blocking.setChecked(True)
+                    self.assertEqual(window.godot_review.model.blockers, {0})
                     window.godot_review.translation.setPlainText('Novo jogo')
-                    self.assertFalse(window.godot_review.table.isRowHidden(0))
-                    window.godot_review.save.click()
+                    window.godot_review.refresh_issues()
+                    self.assertEqual(window.godot_review.proxy.rowCount(), 1)
+                    window.godot_review.save_button.click()
                     self.assertTrue(window.translated_input.text().endswith(godot.REVIEW_FILENAME))
                     window.engine_combo.setCurrentIndex(window.engine_combo.findData('renpy'))
                     self.assertTrue(window.nav_buttons[PAGE_GODOT_REVIEW].isHidden())

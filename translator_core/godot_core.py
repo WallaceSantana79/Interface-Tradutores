@@ -36,6 +36,31 @@ _COLLECTOR_TEXT = {
     'upgrades.gdc': (*range(5, 10), 55, 57, 59, 60, 61),
     'school_story.gdc': (*range(57, 75),),
 }
+_COLLECTOR_MORE_TEXT = {
+    'intermission.gdc': (29, 30, 31, 32, 33, 34, 94, 99, 132, 140, 145, 156, 161, 168, 170, 186),
+    'inn.gdc': (19, 23, 25, 27, *range(30, 34), *range(35, 48), 50, 53, 55, 57, 60, 71, 72, 73, 78,
+                *range(80, 88), 89, 92, 93, 94, 95, 115, 205, 215, 229, 232, 234, 243, 245, 247,
+                257, 261, 262, 263, 264, *range(268, 272), *range(273, 287), *range(288, 292), 300, 303, 307),
+    'estate.gdc': (150, 194, 196, 198, 200, 202, 244, *range(245, 270, 2), 279, 284, 286, 290, 300, 330, 332, 337, 367),
+    'prison.gdc': (40, 41, 42, 44, 45, 46, 121, *range(130, 140), 163, 165, 239, 242, 250, 260, 290),
+    'school.gdc': (145, 146, 174, 180, 181, 183, 184, 186, 187, 189, 190, 191, 194, 201, 203, 204, 205, 207,
+                   220, 221, 223, 228, 229, 234, 242, 249, 258, *range(261, 270), 285, 336, 343, 346,
+                   347, 351, 354, 355, 358, 371, 386, 397, 398),
+    'basement.gdc': (66, 67, 80, 81, 83, 84, 92, 94, 132, 133, *range(135, 139), *range(140, 144),
+                     191, 192, 197, 219, 222, 223, 232),
+}
+_DISPLAY_TERMS = {
+    ('intermission.gdc', 29, 'Easy'): 'Fácil',
+    ('intermission.gdc', 30, 'Normal'): 'Normal',
+    ('intermission.gdc', 31, 'Nightmare'): 'Pesadelo',
+    ('intermission.gdc', 94, 'Back'): 'Voltar',
+    ('intermission.gdc', 99, 'Difficulty'): 'Dificuldade',
+    ('intermission.gdc', 168, 'DIFFICULTY'): 'DIFICULDADE',
+    ('inn.gdc', 33, 'Back'): 'Voltar',
+    ('inn.gdc', 229, 'Difficulty'): 'Dificuldade',
+    ('menu.gdc', 20, 'Back'): 'Voltar',
+    ('controls.gdc', 95, 'Back'): 'Voltar',
+}
 
 
 def find_pack(project: Path) -> Path:
@@ -211,18 +236,21 @@ class Script:
         return struct.pack('<4sII', b'GDSC', 101, 0) + data
 
 
-def _text_entry(value: str):
+def _text_entry(value: str, *, protect_layout=False):
     tokens = []
 
     def protect(match):
         tokens.append(match[0])
         return f'[PLACEHOLDER_{len(tokens) - 1}]'
 
-    protected = re.sub(r'\r\n|[\r\n\t]|' + _FORMAT.pattern, protect, value)
+    pattern = r'\r\n|[\r\n\t]|' + _FORMAT.pattern
+    if protect_layout:
+        pattern += r'|\|'
+    protected = re.sub(pattern, protect, value)
     return {'source': value, 'protected': protected, 'tokens': tokens}
 
 
-def _collect(files, digest=None):
+def _collect(files, digest=None, *, profile=3):
     groups = {}
     for name in ('menu.gdc', 'intro.gdc'):
         if name not in files:
@@ -236,10 +264,11 @@ def _collect(files, digest=None):
             selected.extend((index, None) for index, (_, _, value) in script.strings.items() if value == _CONTINUE)
         groups[name] = [{'index': index, 'line': line, **_text_entry(script.strings[index][2])} for index, line in selected]
     if digest == _COLLECTOR_011:
-        for name, indices in _COLLECTOR_TEXT.items():
+        profile_resources = _COLLECTOR_TEXT | (_COLLECTOR_MORE_TEXT if profile >= 3 else {})
+        for name, indices in profile_resources.items():
             script = Script.read(files[name])
             groups.setdefault(name, []).extend(
-                {'index': index, 'line': script.lines[index], **_text_entry(script.strings[index][2])}
+                {'index': index, 'line': script.lines[index], **_text_entry(script.strings[index][2], protect_layout=name == 'estate.gdc')}
                 for index in indices
             )
     return groups
@@ -259,7 +288,7 @@ def exportar_godot(project: Path, workspace: Path) -> JobResult:
         pack = find_pack(project)
         _, files, digest = _read_pack(pack)
         groups = _collect(files, digest)
-        plan = {'project': str(project.resolve()), 'pack': pack.name, 'digest': digest, 'profile': 2,
+        plan = {'project': str(project.resolve()), 'pack': pack.name, 'digest': digest, 'profile': 3,
                 'files': {f'ARQUIVO_{i:03d}': {'path': name, 'rows': rows} for i, (name, rows) in enumerate(groups.items())}}
         workspace.mkdir(parents=True, exist_ok=True)
         txt = workspace / TRANSLATIONS_FILENAME
@@ -287,7 +316,16 @@ def validate_row(row, translated: str) -> str:
     return code.sub(lambda match: row['tokens'][int(match[1])], translated)
 
 
-def read_translation(plan, text):
+def _display_translation(plan, resource, row, value, automatic):
+    key = (resource, row['index'], row['source'])
+    if key == ('menu.gdc', 4, 'Exit') and value.strip().casefold() in {'saia', 'saia.', 'sair.'}:
+        return 'Sair'
+    if automatic and plan.get('digest') == _COLLECTOR_011:
+        return _DISPLAY_TERMS.get(key, value)
+    return value
+
+
+def read_translation(plan, text, *, automatic=False):
     text = text.replace('\r\n', '\n').replace('\r', '\n')
     matches = list(_BLOCK.finditer(text))
     if not matches or text[:matches[0].start()].strip() or [m[1] for m in matches] != list(plan['files']):
@@ -300,8 +338,7 @@ def read_translation(plan, text):
         if len(lines) != len(file['rows']):
             raise ValueError(f"{file['path']}: {len(lines)} linhas no TXT, {len(file['rows'])} esperadas.")
         output[match[1]] = [
-            'Sair' if file['path'] == 'menu.gdc' and row['index'] == 4 and row['source'] == 'Exit'
-            and value.strip().casefold() in {'saia', 'saia.', 'sair.'} else value
+            _display_translation(plan, file['path'], row, value, automatic)
             for row, value in zip(file['rows'], lines, strict=True)
         ]
     return output
@@ -348,7 +385,10 @@ def importar_godot(project: Path, workspace: Path, txt: Path) -> JobResult:
         header, files, digest = _read_pack(pack)
         if plan['pack'] != pack.name or plan['digest'] != digest:
             raise ValueError('O pacote original mudou. Exporte novamente.')
-        expected = _collect(files, digest if plan.get('profile') == 2 else None)
+        profile = plan.get('profile', 1)
+        if profile not in (1, 2, 3):
+            raise ValueError('Versão do plano Godot não suportada.')
+        expected = _collect(files, digest if profile >= 2 else None, profile=profile)
         if {file['path']: file['rows'] for file in plan['files'].values()} != expected:
             raise ValueError('O plano não corresponde às entradas originais do pacote.')
         for name, replacements in translations.items():

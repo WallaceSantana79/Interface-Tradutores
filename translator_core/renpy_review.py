@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .renpy_core import MAP_FILENAME, _build_full_translations_from_plan, _load_export_plan, _memory_game_key, _validate_translation_fragment, carregar_traducoes_global, extrair_textos
+from .title_policy import GAME_TITLE_STATUS
 from .utils import create_backup_snapshot
 
 
@@ -119,7 +120,7 @@ def review_translations(workspace: Path, translated: Path, project: Path) -> lis
         if not isinstance(file, dict):
             continue
         for index, (item, translation) in enumerate(zip(file.get("items", []), translations.get(file.get("key"), []))):
-            if not isinstance(item, dict) or item.get("status") == "skip":
+            if not isinstance(item, dict) or item.get("status") in {"skip", GAME_TITLE_STATUS}:
                 continue
             source = str(item.get("source") or "")
             visible_source = re.sub(r"\[PLACEHOLDER_\d+\]", "", source).strip()

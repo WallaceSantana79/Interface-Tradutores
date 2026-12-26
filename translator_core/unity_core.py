@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, TextIO
 
 from .models import JobResult
+from .title_policy import is_game_title_key
 from .utils import create_backup_snapshot, ensure_directory
 
 try:
@@ -293,6 +294,8 @@ def _looks_like_technical_path(text: str) -> bool:
 
 
 def _should_translate_text(value: str, *, key_name: str | None = None) -> bool:
+    if is_game_title_key(key_name):
+        return False
     text = value.strip()
     if not text:
         return False
@@ -581,6 +584,8 @@ def _load_json_targets(path: Path) -> _LoadedUnityFile | None:
     targets: list[_TextTarget] = []
 
     def walk(node: Any, parent: Any, key: Any) -> None:
+        if is_game_title_key(key):
+            return
         if isinstance(node, dict):
             for sub_key, sub_value in node.items():
                 walk(sub_value, node, sub_key)
@@ -634,10 +639,18 @@ def _load_delimited_targets(path: Path, *, forced_delimiter: str | None = None) 
     delimiter = forced_delimiter or _sniff_csv_delimiter(raw)
     rows = list(csv.reader(io.StringIO(raw), delimiter=delimiter))
     targets: list[_TextTarget] = []
+    header = rows[0] if rows else []
+    title_columns = (
+        {index for index, cell in enumerate(header) if is_game_title_key(cell)}
+        if any(cell.strip().casefold() in {"id", "key", "language", "locale", "description", "text"} for cell in header)
+        else set()
+    )
 
     for row_idx, row in enumerate(rows):
+        if len(row) > 1 and is_game_title_key(row[0]) and not title_columns:
+            continue
         for col_idx, cell in enumerate(row):
-            if not _should_translate_text(cell):
+            if col_idx in title_columns or not _should_translate_text(cell):
                 continue
             protected, placeholders = proteger_placeholders(cell)
 
@@ -827,6 +840,8 @@ def _collect_targets_from_container(data: Any, *, parent_key: str | None = None)
     targets: list[_TextTarget] = []
 
     def walk(node: Any, parent: Any, key: Any, key_hint: str | None) -> None:
+        if is_game_title_key(key_hint):
+            return
         if isinstance(node, dict):
             for sub_key, sub_value in node.items():
                 next_hint = sub_key if isinstance(sub_key, str) else key_hint
@@ -870,6 +885,8 @@ def _collect_bundle_localized_targets(tree: Any) -> list[_TextTarget]:
             if isinstance(table_data, list):
                 for row in table_data:
                     if not isinstance(row, dict):
+                        continue
+                    if is_game_title_key(row.get("m_Key")):
                         continue
                     localized_value = row.get("m_Localized")
                     if not isinstance(localized_value, str):

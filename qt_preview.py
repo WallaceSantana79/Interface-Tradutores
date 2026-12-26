@@ -93,8 +93,7 @@ from translator_core.renpy_editor import ReviewIssue, load_txt, review_helper_st
 from translator_core.renpy_language_menu import apply_menu_patches, find_menu_patches
 from translator_core.renpy_diagnostics import console_state, lint_invocation, lint_reports_folder, set_console
 from renpy_review_page import ReviewPage, choose_issue
-from godot_review_page import GodotReview
-from translator_core import godot_core
+from translator_core import godot_core, godot_editor
 from translator_core.renpy_mods import MODS, RenpyMod, mod_state, renpy_game_folder, set_mod_enabled
 from translator_core.renpy_prepare import detectar_versao_renpy, detectar_executavel_jogo, abrir_processo_jogo, executar_unren_em_pasta, listar_launchers, selecionar_launcher_compativel, aplicar_force_language
 
@@ -605,7 +604,6 @@ class MainWindow(QMainWindow):
         self.lint_cancelled = False
         self.translation_cancel = threading.Event()
         self.import_after_translation = False
-        self.godot_review_after_translation = False
         self.automatic_flow = False
         self.generated_path: Path | None = None
         self.export_project: str | None = None
@@ -1512,10 +1510,6 @@ class MainWindow(QMainWindow):
     def translation_worker_stopped(self) -> None:
         self.translation_thread = None
         self.update_translation_recovery()
-        if self.godot_review_after_translation:
-            self.godot_review_after_translation = False
-            if self.engine_combo.currentData() == "godot" and self._has_current_export():
-                self.show_page(PAGE_GODOT_REVIEW)
         if self.import_after_translation:
             self.import_after_translation = False
             QTimer.singleShot(0, self.start_import)
@@ -1560,21 +1554,14 @@ class MainWindow(QMainWindow):
         if result.success and result.generated_files:
             self.translated_input.setText(result.generated_files[0])
             if self.automatic_flow:
-                if self.export_engine == "godot":
-                    self.automatic_flow = False
-                    if self.translation_thread is None:
-                        if self.engine_combo.currentData() == "godot" and self._has_current_export():
-                            self.show_page(PAGE_GODOT_REVIEW)
-                    else:
-                        self.godot_review_after_translation = True
-                    self.update_translation_recovery()
-                    return
                 provider = getattr(self, "active_translation_provider", None)
                 if provider in (ARGOS_LOCAL, CHROME_LOCAL):
+                    question = ("\n\nGerar a cópia jogável agora? Se escolher Não, o TXT fica disponível para revisão."
+                                if self.export_engine == "godot" else
+                                "\n\nContinuar para a importação? Se escolher Não, o TXT fica selecionado para revisão.")
                     answer = QMessageBox.question(
                         self, "Tradução local concluída",
-                        "\n".join([result.message, *result.warnings]) +
-                        "\n\nContinuar para a importação? Se escolher Não, o TXT fica selecionado para revisão.",
+                        "\n".join([result.message, *result.warnings]) + question,
                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
                     )
                     if answer != QMessageBox.Yes:
@@ -2413,48 +2400,47 @@ class MainWindow(QMainWindow):
         return True
 
     def _build_godot_review_page(self) -> QWidget:
-        page, layout = self._page_shell("Revisão Godot", "Compare o original com a tradução. A revisão não altera os arquivos do jogo.")
-        self.godot_review = GodotReview(self, layout, self.save_godot_review)
-        proceed = QPushButton("Continuar para importar")
-        proceed.clicked.connect(lambda: self.show_page(PAGE_IMPORT))
-        layout.addWidget(proceed, alignment=Qt.AlignLeft)
-        return page
+        self.godot_review = ReviewPage(self, godot=True)
+        return self.godot_review
 
     def load_godot_review(self) -> None:
         raw = self.project_input.text().strip()
+        self.godot_review.load(None, force=True)
+        self.godot_review.status.setText("Selecione o projeto Godot e exporte os textos para começar.")
         if not raw:
-            self.godot_review.reset("Selecione a pasta do jogo em Projeto.")
             return
         project = Path(raw).resolve()
         selected = self.translated_input.text().strip()
         current = self._recover_godot_export()
-        if current and selected and Path(selected).is_file():
-            self.godot_review.load(project, self.godot_workspace(), Path(selected))
-            return
-        copy = godot_core.latest_copy(project, self.godot_workspace())
-        if copy:
-            self.godot_review.load(project, copy, copy / godot_core.REVIEW_FILENAME)
-            try:
-                active_plan = godot_core.read_plan(project, self.godot_workspace()) if current else None
-            except (OSError, ValueError, KeyError, TypeError):
-                active_plan = None
-            if not self.godot_review.rows or active_plan != self.godot_review.plan:
-                self.godot_review.translation.setReadOnly(True)
-                if self.godot_review.rows:
-                    self.godot_review.status.setText(self.godot_review.status.text() + " · cópia arquivada (somente leitura)")
-        elif current:
-            self.godot_review.load(project, self.godot_workspace(), self.generated_path)
-        else:
-            self.godot_review.reset("Exporte os textos deste jogo para começar.")
-
-    def save_godot_review(self, project: Path, reviewed_plan, lines) -> None:
         workspace = self.godot_workspace()
-        plan = godot_core.read_plan(project, workspace)
-        if plan != reviewed_plan:
-            raise ValueError("A exportação mudou desde que a revisão foi aberta.")
-        godot_core.validate_translation(plan, lines)
-        godot_core.save_review(workspace, lines)
-        self.translated_input.setText(str(workspace / godot_core.REVIEW_FILENAME))
+        try:
+            if current and selected and Path(selected).is_file():
+                doc = godot_editor.load_txt(project, workspace, Path(selected))
+            elif copy := godot_core.latest_copy(project, workspace):
+                archived = not current or godot_core.read_plan(project, copy) != godot_core.read_plan(project, workspace)
+                doc = godot_editor.load_txt(project, copy, copy / godot_core.REVIEW_FILENAME, archived=archived)
+            elif current:
+                doc = godot_editor.load_txt(project, workspace, self.generated_path)
+            else:
+                return
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.godot_review.status.setText(str(exc))
+            return
+        self.godot_review.show_document(doc)
+
+    def confirm_godot_review(self, project: str, translated: str) -> bool:
+        try:
+            doc = godot_editor.load_txt(Path(project), self.godot_workspace(), Path(translated))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            QMessageBox.warning(self, "Revisão Godot", str(exc))
+            return False
+        issues = doc.warnings()
+        if not issues:
+            return True
+        choice = choose_issue(self, doc, issues, set())
+        if choice not in (None, True) and self.show_page(PAGE_GODOT_REVIEW, load_review=False):
+            self.godot_review.show_document(doc, issues, focus=choice, blocking_only=True)
+        return False
 
     def review_operations_busy(self) -> bool:
         return any((self.export_thread, self.import_thread, self.translation_thread, self.lint_process))
@@ -2518,7 +2504,7 @@ class MainWindow(QMainWindow):
         self.godot_review_button.setVisible(godot)
         self.import_button.setText("Validar e gerar cópia" if godot else "Validar e importar")
         self.open_imported_game_button.setText("Abrir cópia traduzida" if godot else "Abrir jogo")
-        self.auto_button.setText("Exportar e traduzir com Argos" if godot else "Exportar + traduzir + importar automaticamente")
+        self.auto_button.setText("Exportar + traduzir + gerar cópia" if godot else "Exportar + traduzir + importar automaticamente")
         self.rpgm_review_button.setVisible(engine == "rpgm")
         if ((not renpy and self.stack.currentIndex() == PAGE_REVIEW)
                 or (engine != "rpgm" and self.stack.currentIndex() == PAGE_RPGM_REVIEW)
@@ -2716,11 +2702,12 @@ class MainWindow(QMainWindow):
     def review_session_key(self, doc):
         # The map and original export identify the session; editing the translated
         # TXT invalidates only acknowledgements for the edited occurrences.
-        workspace = self.review_workspace()
-        paths = [workspace / name for name in ("renpy_mapa_arquivos.json", "renpy_export_plan.json", "all_translations.txt")]
-        fingerprint = tuple(hashlib.sha256(
-            doc.originals.get(path, b"")
-        ).hexdigest() for path in paths if path != doc.txt)
+        if isinstance(doc, godot_editor.GodotDocument):
+            fingerprint = (hashlib.sha256(json.dumps(doc.plan, sort_keys=True).encode()).hexdigest(),)
+        else:
+            workspace = self.review_workspace()
+            paths = [workspace / name for name in ("renpy_mapa_arquivos.json", "renpy_export_plan.json", "all_translations.txt")]
+            fingerprint = tuple(hashlib.sha256(doc.originals.get(path, b"")).hexdigest() for path in paths if path != doc.txt)
         key = (doc.project, doc.language, doc.txt, fingerprint)
         if doc.txt:
             current = hashlib.sha256(doc.originals[doc.txt]).digest()
@@ -2941,6 +2928,8 @@ class MainWindow(QMainWindow):
         rpgm_review = self.export_engine == "rpgm" and self.has_rpgm_review_plan(project)
         if rpgm_review and not self.confirm_rpgm_review(project, translated):
             return
+        if self.export_engine == "godot" and not self.confirm_godot_review(project, translated):
+            return
         try:
             result = pre_validar_importacao(self.export_engine, project, preview_workspace_root(), translated, renpy_language=self.export_language)
         except Exception as exc:
@@ -2993,7 +2982,7 @@ class MainWindow(QMainWindow):
             self.review_page.load(None)
             self.rpgm_review_page.load(None)
             if self.export_engine == "godot":
-                self.godot_review.reset("Cópia traduzida gerada.")
+                self.godot_review.load(None, force=True)
             self.import_log_path = result.log_file
             self.last_import_scope = self._translation_scope()
             if self.force_language_check.isChecked() and self.export_engine == "renpy":
@@ -3428,7 +3417,7 @@ class MainWindow(QMainWindow):
         if self.translation_provider.currentData() not in ENGINE_PROVIDERS[self.engine_combo.currentData()]:
             QMessageBox.warning(self, "Tradução local", "Selecione um serviço compatível com a engine do projeto.")
             return
-        question = ("Exportar e traduzir com Argos agora? O app abrirá a revisão antes de gerar qualquer cópia do jogo."
+        question = ("Exportar e traduzir com Argos agora? Ao concluir, o app pedirá confirmação para gerar a cópia jogável."
                     if self.engine_combo.currentData() == "godot" else
                     "Exportar, traduzir com o serviço selecionado e importar no jogo? A pré-validação será exibida se houver alertas.")
         if QMessageBox.question(self, "Fluxo automático", question, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
@@ -3561,6 +3550,8 @@ class MainWindow(QMainWindow):
             top = [item for item in top if item["new"]][:10]
             summary = (f"Total: {report['total']}\nReaproveitadas: {report['reused']}\n"
                        f"Novas ou alteradas: {report['new']}\n\nTXT: {self.generated_path}")
+            if report.get("protected_titles"):
+                summary += "\n\nO título original do jogo foi preservado."
             if top:
                 summary += "\n\nArquivos com mais falas novas ou alteradas:\n" + "\n".join(f"{item['path']}: {item['new']}" for item in top)
             if self.automatic_flow:

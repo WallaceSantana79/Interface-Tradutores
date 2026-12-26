@@ -16,6 +16,7 @@ from translator_core.renpy_editor import (
     set_review_helper, validate_edit,
 )
 from translator_core import rpgm_editor
+from translator_core import godot_editor
 
 
 def review_pattern(query: str, regex: bool, case: bool, whole: bool) -> QRegularExpression:
@@ -212,10 +213,11 @@ class ReviewLoader(QObject):
 
 
 class ReviewPage(QWidget):
-    def __init__(self, window, *, rpgm=False):
+    def __init__(self, window, *, rpgm=False, godot=False):
         super().__init__(window)
         self.window = window
         self.rpgm = rpgm
+        self.godot = godot
         self.thread = None
         self.request = None
         self.session_issues = []
@@ -234,7 +236,7 @@ class ReviewPage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 16, 24, 18)
         top = QHBoxLayout()
-        title = QLabel("Revisão RPG Maker" if rpgm else "Revisão Ren'Py")
+        title = QLabel("Revisão Godot" if godot else "Revisão RPG Maker" if rpgm else "Revisão Ren'Py")
         title.setObjectName("pageTitle")
         top.addWidget(title)
         top.addStretch()
@@ -242,6 +244,7 @@ class ReviewPage(QWidget):
         self.mode.addItems(["No jogo", "Antes de importar"])
         self.mode.currentIndexChanged.connect(self.switch_mode)
         top.addWidget(self.mode)
+        self.mode.setVisible(not godot)
         self.button(top, "Recarregar lista", self.reload)
         layout.addLayout(top)
         if rpgm:
@@ -423,7 +426,9 @@ class ReviewPage(QWidget):
 
     def reload(self):
         if self.confirm_leave():
-            if self.rpgm:
+            if self.godot:
+                self.window.load_godot_review()
+            elif self.rpgm:
                 self.window.load_rpgm_review_page(bool(self.mode.currentIndex()))
             else:
                 self.window.load_review_page(bool(self.mode.currentIndex()))
@@ -483,8 +488,8 @@ class ReviewPage(QWidget):
     def set_mode_controls(self, txt):
         if self.rpgm:
             self.original_button.setVisible(not txt)
-        self.memory.setVisible(not txt)
-        self.helper.setVisible(not txt and not self.rpgm)
+        self.memory.setVisible(not txt and not self.godot)
+        self.helper.setVisible(not txt and not self.rpgm and not self.godot)
         self.return_button.setVisible(txt)
         self.save_button.setText("Salvar no TXT" if txt else "Salvar no jogo")
 
@@ -492,6 +497,8 @@ class ReviewPage(QWidget):
         return rpgm_editor.load_txt if self.rpgm else load_txt
 
     def workspace(self):
+        if self.godot:
+            return self.window.godot_workspace()
         return self.window.rpgm_review_workspace() if self.rpgm else self.window.review_workspace()
 
     def show_document(self, doc, issues=None, *, focus=None, warnings_only=False, blocking_only=False, extra=()):
@@ -506,6 +513,8 @@ class ReviewPage(QWidget):
         self.mode.setCurrentIndex(int(doc.txt is not None))
         self.mode.blockSignals(previous)
         self.set_mode_controls(doc.txt is not None)
+        if self.godot and doc.archived:
+            self.return_button.hide()
         self.session_issues = list(extra)
         self.saved_issues = doc.warnings() if issues is None else list(issues)
         self.model.reset_document(doc)
@@ -630,7 +639,7 @@ class ReviewPage(QWidget):
         drafts = self.model.drafts
         self.issues = [*self.session_issues, *(issue for issue in self.saved_issues if issue.row not in drafts)]
         for index, text in drafts.items():
-            validator = rpgm_editor.row_issues if self.rpgm else row_issues
+            validator = godot_editor.row_issues if self.godot else rpgm_editor.row_issues if self.rpgm else row_issues
             self.issues.extend(validator(doc.rows[index], index, text))
         self.model.alerts = {issue.row for issue in self.issues if issue.row is not None}
         self.model.blockers = {issue.row for issue in self.issues if issue.blocking and issue.row is not None}
@@ -699,7 +708,8 @@ class ReviewPage(QWidget):
         if self.rpgm and not self.model.doc.txt:
             self.search.setFocus()
             return
-        hint = "Número da linha do TXT (ou txt:linha)" if self.rpgm else "Número, caminho/arquivo.rpy:linha ou txt:linha"
+        hint = ("Número, recurso.gdc:linha ou txt:linha" if self.godot else
+                "Número da linha do TXT (ou txt:linha)" if self.rpgm else "Número, caminho/arquivo.rpy:linha ou txt:linha")
         text, ok = QInputDialog.getText(self, "Ir à linha", hint)
         if not ok:
             return
@@ -746,7 +756,7 @@ class ReviewPage(QWidget):
             try:
                 after = substitute(self.proxy.pattern, before, self.replacement.text(), self.regex.isChecked())
                 if after != before:
-                    validator = rpgm_editor.validate_edit if self.rpgm else validate_edit
+                    validator = godot_editor.validate_edit if self.godot else rpgm_editor.validate_edit if self.rpgm else validate_edit
                     validator(row, after)
                     changes[index] = after
                     if len(previews) < 12:
@@ -783,7 +793,13 @@ class ReviewPage(QWidget):
         try:
             unique = self.workspace()
             drafts = self.model.drafts.copy()
-            if self.rpgm and doc.txt:
+            if self.godot:
+                path = godot_editor.save_review(doc, drafts, unique)
+                self.window.translated_input.setText(str(path))
+                refreshed = godot_editor.load_txt(doc.project, unique, path)
+                self.window.note_review_txt_save(doc, refreshed, drafts.keys())
+                notices = []
+            elif self.rpgm and doc.txt:
                 path = rpgm_editor.save_review(doc, drafts, unique)
                 self.window.translated_input.setText(str(path))
                 refreshed = self.txt_loader()(doc.project, doc.language, unique, path)
@@ -812,6 +828,8 @@ class ReviewPage(QWidget):
         if self.rpgm:
             self.status.setText(f"Salvo no TXT: {refreshed.txt}. Nenhum arquivo do jogo alterado." if doc.txt else
                                 "Salvo no jogo com backup. Reabra o jogo para ver as alterações.")
+        if self.godot:
+            self.status.setText(f"Salvo no TXT: {refreshed.txt}. A cópia jogável só muda ao importar.")
         if notices:
             self.status.setToolTip("\n".join(notices))
             self.status.setText(self.status.text() + " " + " ".join(notices[1:]))

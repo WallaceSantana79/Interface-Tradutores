@@ -11,6 +11,7 @@ from pathlib import Path
 
 from . import renpy_core as core
 from .renpy_review import record_history
+from .title_policy import GAME_TITLE_STATUS
 from .utils import create_backup_snapshot
 
 
@@ -36,6 +37,7 @@ class ReviewRow:
     placeholders: tuple[str, ...] = ()
     block: str = ""
     speaker: str | None = None
+    game_title: bool = False
 
 
 @dataclass(frozen=True)
@@ -92,7 +94,10 @@ def _safe(path: Path, root: Path) -> Path:
     return path.resolve()
 
 
-def _located(content: str, file: str, path: Path, language: str) -> list[ReviewRow]:
+def _located(
+    content: str, file: str, path: Path, language: str,
+    titles: frozenset[str] = frozenset(), title_candidates: frozenset[str] = frozenset(),
+) -> list[ReviewRow]:
     lines = content.splitlines(keepends=True)
     offsets = []
     position = 0
@@ -158,10 +163,13 @@ def _located(content: str, file: str, path: Path, language: str) -> list[ReviewR
             source = match[1]
             protected, tags = core.proteger_placeholders(source)
             candidate = translated[item] if aligned and item < len(translated) else None
-            span = tuple(offsets[next_index] + i for i in candidate.span(1)) if editable and candidate else (0, 0)
+            game_title = old and len(original) == 1 and core._is_game_title_string(path, source, titles, title_candidates)
+            writable = editable and not game_title
+            span = tuple(offsets[next_index] + i for i in candidate.span(1)) if writable and candidate else (0, 0)
             result.append(ReviewRow(file, next_index + 1 if candidate else None, source, candidate[1] if candidate else "",
-                                    path if editable else None, span, protected_source=protected, placeholders=tuple(tags),
-                                    block=block, speaker=speaker if aligned and actual == prefix and len(original) == 1 else None))
+                                    path if writable else None, span, protected_source=protected, placeholders=tuple(tags),
+                                    block=block, speaker=speaker if aligned and actual == prefix and len(original) == 1 else None,
+                                    game_title=game_title))
             if not old and candidate:
                 dialogue_candidates.append(len(result) - 1)
     finish_block()
@@ -175,13 +183,14 @@ def load_game(project: Path, language: str) -> ReviewDocument:
         raise ValueError(f"Não encontrei os arquivos .rpy de tradução do idioma {language}.")
     folder = _safe(folder, project)
     doc = ReviewDocument(project, language)
+    titles, title_candidates = core._game_title_values(project), core._game_title_candidates(project)
     for file in sorted(folder.rglob("*.rpy")):
         path = _safe(file, folder)
         if path in doc.originals or not path.is_file():
             continue
         raw = path.read_bytes()
         doc.originals[path] = raw
-        doc.rows.extend(_located(_text(raw), path.relative_to(project).as_posix(), path, language))
+        doc.rows.extend(_located(_text(raw), path.relative_to(project).as_posix(), path, language, titles, title_candidates))
     return doc
 
 
@@ -248,14 +257,18 @@ def load_txt(project: Path, language: str, workspace: Path, txt: Path) -> Review
     else:
         reference = None
     line_starts = [pos + 1 for pos, char in enumerate(norm) if char == "\n"]
+    titles, title_candidates = core._game_title_values(project), core._game_title_candidates(project)
     for key, file in mapping.items():
         path = _safe(project / file, folder)
         if path.suffix.lower() != ".rpy":
             raise ValueError(f"Arquivo .rpy inválido: {file}")
         blob = path.read_bytes()
         doc.originals[path] = blob
+        title_slots: set[int] = set()
         located = _located(_text(blob), file, path, language)
-        sources, tags, speakers = core._extract_text_slots(path)
+        sources, tags, speakers = core._extract_text_slots(
+            path, title_slots=title_slots, titles=titles, title_candidates=title_candidates,
+        )
         items = entries[key]["items"] if plan else [
             {"status": "new" if source else "skip", "source": source, "placeholders": ph}
             for source, ph in zip(sources, tags, strict=True)
@@ -276,7 +289,7 @@ def load_txt(project: Path, language: str, workspace: Path, txt: Path) -> Review
         located_index = 0
         sequence_ok = [row.protected_source for row in located] == [text for text in sources if text]
         cursor = 0
-        for item in items:
+        for index, item in enumerate(items):
             kind, protected, ph = item["status"], item["source"], tuple(item["placeholders"])
             if kind == "skip":
                 cursor += int(not plan)
@@ -290,6 +303,12 @@ def load_txt(project: Path, language: str, workspace: Path, txt: Path) -> Review
             span = (0, 0)
             target = None
             txt_line = None
+            game_title = kind == GAME_TITLE_STATUS or index in title_slots
+            if game_title:
+                cursor += int(kind == "new")
+                doc.rows.append(ReviewRow(file, line, original, original, protected_source=protected,
+                                          placeholders=ph, block="strings", game_title=True))
+                continue
             value = item.get("translation", "") if kind == "memory" else ""
             if core._invalid_plan_memory(item):
                 value = protected
@@ -339,6 +358,8 @@ def validate_edit(row: ReviewRow, text: str) -> str:
 
 
 def row_issues(row: ReviewRow, index: int, text: str) -> list[ReviewIssue]:
+    if row.game_title:
+        return []
     reasons: list[tuple[str, bool]] = []
     source = row.source.strip()
     value = text.strip()

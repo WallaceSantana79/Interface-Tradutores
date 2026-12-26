@@ -15,6 +15,7 @@ from typing import TextIO
 
 from .models import JobResult
 from .renpy_ui_terms import UI_TERMS_FILENAME, menu_label, preserves_date
+from .title_policy import GAME_TITLE_STATUS
 from .utils import create_backup_snapshot, ensure_directory
 
 TRANSLATIONS_FILENAME = "all_translations.txt"
@@ -57,6 +58,11 @@ _QUOTE_ESCAPE = re.compile(r'\\[\\"]')
 _TEXT_ESCAPE = re.compile(r'\\[nrt"\\]')
 _SENTENCE_GAP = re.compile(r'(?<=[.!?]) +(?=[^\W\d_])')
 _QUOTED_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
+_TITLE_DECLARATION = re.compile(
+    r'''^\s*(?:define\s+|\$\s*)?config\.(?:name|window_title)\s*=\s*
+        (?:(?P<wrapper>_{1,2})\(\s*)?(?P<literal>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')
+        (?(wrapper)\s*\))\s*(?:\#.*)?$''', re.VERBOSE,
+)
 _SAY_SUFFIX_START = re.compile(r"\s*(?:$|#|\(|(?:with|id|nointeract)\b)")
 MEMORY_FALLBACK_NOTICE = "A tradução da memória está inválida; o texto original será mantido nesta importação."
 _SPEAKER_PREFIX = re.compile(r"([\w.]+)(?:\s+(?:@\s*)?[\w.]+)*")
@@ -433,7 +439,48 @@ def dialogue_speaker(prefix: str) -> str | None:
     return None
 
 
-def _extract_text_slots(caminho: Path, *, ui_labels: dict[int, str] | None = None) -> tuple[list[str], list[list[str]], list[str | None]]:
+def _game_title_values(project: Path) -> frozenset[str]:
+    root = _renpy_identity_root(project)
+    game = root / "game"
+    if not game.is_dir() and (project / "tl").is_dir():
+        game = project
+    values = set()
+    for path in game.glob("*.rpy"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            with path.open(encoding="utf-8-sig") as script:
+                for line in script:
+                    match = _TITLE_DECLARATION.fullmatch(line.rstrip("\r\n")) if "config." in line else None
+                    if match:
+                        literal = match["literal"]
+                        if literal[1:-1]:
+                            value = literal[1:-1]
+                            values.add(value if literal[0] == '"' else _escape_renpy_inner_quotes(value.replace("\\'", "'")))
+        except (OSError, UnicodeError):
+            continue
+    return frozenset(values)
+
+
+def _game_title_candidates(project: Path) -> frozenset[str]:
+    root = _renpy_identity_root(project)
+    names = [root.name, *_project_identity(project)["executables"]]
+    return frozenset(token for name in names if (token := re.sub(r"[^a-z0-9]", "", _slugify_game_name(name))))
+
+
+def _is_game_title_string(path: Path, text: str, titles: frozenset[str], candidates: frozenset[str]) -> bool:
+    # Ren'Py string translations are keyed by the complete original; say blocks are not.
+    if text in titles:
+        return True
+    return (not titles and path.name.casefold() == "options.rpy"
+            and bool(text) and re.sub(r"[^a-z0-9]", "", text.casefold()) in candidates)
+
+
+def _extract_text_slots(
+    caminho: Path, *, ui_labels: dict[int, str] | None = None,
+    title_slots: set[int] | None = None, titles: frozenset[str] = frozenset(),
+    title_candidates: frozenset[str] = frozenset(),
+) -> tuple[list[str], list[list[str]], list[str | None]]:
     textos: list[str] = []
     placeholders_list: list[list[str]] = []
     speakers: list[str | None] = []
@@ -488,10 +535,13 @@ def _extract_text_slots(caminho: Path, *, ui_labels: dict[int, str] | None = Non
             matches = extract_all_quoted_text(linha)
             for quoted in matches:
                 protegido, phs = proteger_placeholders(quoted)
-                if ui_labels is not None and strings_block and len(matches) == 1:
-                    label = menu_label(caminho, protegido, phs)
-                    if label is not None:
-                        ui_labels[len(textos)] = label
+                if strings_block and len(matches) == 1:
+                    if title_slots is not None and _is_game_title_string(caminho, quoted, titles, title_candidates):
+                        title_slots.add(len(textos))
+                    elif ui_labels is not None:
+                        label = menu_label(caminho, protegido, phs)
+                        if label is not None:
+                            ui_labels[len(textos)] = label
                 textos.append(protegido)
                 placeholders_list.append(phs)
                 speakers.append(None)
@@ -728,9 +778,11 @@ def _renpy_say_suffix(line: str, original: str, *, require_duplicate: bool = Fal
 
 
 def reintegrar(path: Path, traducoes: list[str], ph_map: list[list[str]], log: TextIO, *,
-               output_path: Path | None = None, skipped: set[int] | None = None) -> None:
+               output_path: Path | None = None, skipped: set[int] | None = None,
+               title_slots: set[int] | None = None) -> None:
     name = path.name
     skipped = skipped or set()
+    title_slots = title_slots or set()
     with path.open("r", encoding="utf-8-sig") as f:
         lines = f.readlines()
 
@@ -891,10 +943,9 @@ def reintegrar(path: Path, traducoes: list[str], ph_map: list[list[str]], log: T
                 continue
             tr = traducoes[idx]
             tags = ph_map[idx] if idx < len(ph_map) else []
-            tr = restaurar_placeholders(tr, tags)
-            tr = corrigir_aspas(tr)
+            tr = matches[0] if idx in title_slots else corrigir_aspas(restaurar_placeholders(tr, tags))
 
-            if "[PLACEHOLDER_" in tr:
+            if idx not in title_slots and "[PLACEHOLDER_" in tr:
                 log.write(f"[FALHA DE TAG] {name} | Old | idx {idx}\n")
 
             if i + 1 < len(lines) and re.match(r'^\s*new\s*".*"', lines[i + 1]):
@@ -946,14 +997,18 @@ def exportar_renpy(
             message="Nenhum arquivo .rpy encontrado para exportação. Confira a pasta de tradução e os filtros selecionados.",
         )
 
-    export_entries: list[tuple[str, list[str], list[list[str]], list[str | None], dict[int, str]]] = []
+    export_entries: list[tuple[str, list[str], list[list[str]], list[str | None], dict[int, str], set[int]]] = []
+    titles, title_candidates = _game_title_values(project), _game_title_candidates(project)
 
     for caminho in arquivos_rpy:
         ui_labels: dict[int, str] = {}
-        textos, phs_list, speakers = _extract_text_slots(caminho, ui_labels=ui_labels)
+        title_slots: set[int] = set()
+        textos, phs_list, speakers = _extract_text_slots(
+            caminho, ui_labels=ui_labels, title_slots=title_slots, titles=titles, title_candidates=title_candidates,
+        )
         if textos:
             relpath = caminho.relative_to(project).as_posix()
-            export_entries.append((relpath, textos, phs_list, speakers, ui_labels))
+            export_entries.append((relpath, textos, phs_list, speakers, ui_labels, title_slots))
 
     mapa_arquivos: dict[str, str] = {}
     translations_path = workspace / TRANSLATIONS_FILENAME
@@ -961,10 +1016,9 @@ def exportar_renpy(
     map_path = workspace / MAP_FILENAME
     plan_path = workspace / EXPORT_PLAN_FILENAME
     memory = _load_translation_memory(project) if use_translation_memory else None
-    total_texts = sum(
-        sum(1 for texto in textos if texto != "")
-        for _relpath, textos, _placeholders, _speakers, _ui_labels in export_entries
-    )
+    protected_titles = sum(len(entry[-1]) for entry in export_entries)
+    use_plan = use_translation_memory or bool(protected_titles)
+    total_texts = sum(sum(bool(texto) for texto in entry[1]) - len(entry[-1]) for entry in export_entries)
     reused_count = 0
     new_count = 0
     plan_files: list[dict] = []
@@ -974,7 +1028,7 @@ def exportar_renpy(
     with translations_path.open("w", encoding="utf-8-sig") as f_txt, placeholders_path.open(
         "w", encoding="utf-8-sig"
     ) as f_ph:
-        for i, (relpath, textos, placeholders, speakers, ui_labels) in enumerate(export_entries):
+        for i, (relpath, textos, placeholders, speakers, ui_labels, title_slots) in enumerate(export_entries):
             chave_arquivo = f"ARQUIVO_{i:03d}"
             mapa_arquivos[chave_arquivo] = relpath
             visible_texts: list[str] = []
@@ -984,6 +1038,9 @@ def exportar_renpy(
 
             for idx_t, texto in enumerate(textos):
                 phs = placeholders[idx_t]
+                if idx_t in title_slots:
+                    plan_items.append({"status": GAME_TITLE_STATUS, "source": texto, "placeholders": phs})
+                    continue
                 # A comment such as "# voice" occupies a reintegration slot but is not dialogue.
                 if texto == "":
                     plan_items.append(
@@ -1034,9 +1091,9 @@ def exportar_renpy(
                 )
 
             plan_files.append({"key": chave_arquivo, "relpath": relpath, "items": plan_items})
-            output_texts = visible_texts if use_translation_memory else textos
-            output_placeholders = visible_placeholders if use_translation_memory else placeholders
-            output_labels = visible_labels if use_translation_memory else ui_labels
+            output_texts = visible_texts if use_plan else textos
+            output_placeholders = visible_placeholders if use_plan else placeholders
+            output_labels = visible_labels if use_plan else ui_labels
 
             f_txt.write(f"=== {chave_arquivo} ===\n")
             txt_line += 1
@@ -1065,11 +1122,12 @@ def exportar_renpy(
     else:
         terms_path.unlink(missing_ok=True)
     warnings: list[str] = []
-    if use_translation_memory:
+    if use_plan:
         plan = {
             "schema_version": 1,
             "game_key": _memory_game_key(project),
-            "memory_path": str(_memory_path_for_project(project)),
+            "use_translation_memory": use_translation_memory,
+            **({"memory_path": str(_memory_path_for_project(project))} if use_translation_memory else {}),
             "total_texts": total_texts,
             "reused_count": reused_count,
             "new_count": new_count,
@@ -1078,16 +1136,16 @@ def exportar_renpy(
         }
         plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
         generated_files.append(str(plan_path))
-        warnings.append(
-            f"Memória Ren'Py: {total_texts} fala(s), {reused_count} reaproveitada(s), {new_count} nova(s)."
-        )
     else:
         _remove_export_plan(workspace)
+    if use_translation_memory:
+        warnings.append(f"Memória Ren'Py: {total_texts} fala(s), {reused_count} reaproveitada(s), {new_count} nova(s).")
 
     export_report = {
         "total": total_texts,
         "reused": reused_count,
         "new": new_count,
+        "protected_titles": protected_titles,
         "files": [
             {"path": entry["relpath"], "new": sum(item["status"] == "new" for item in entry["items"])}
             for entry in plan_files
@@ -1153,7 +1211,7 @@ def _build_full_translations_from_plan(
             clean_placeholders = [str(ph) for ph in placeholders]
             status = item.get("status")
 
-            if status == "skip":
+            if status in {"skip", GAME_TITLE_STATUS}:
                 translation = str(item.get("source") or "")
             elif status == "memory":
                 translation = str(item.get("source") or "") if _invalid_plan_memory(item) else item["translation"]
@@ -1199,7 +1257,7 @@ def _update_translation_memory_from_import(
             if not isinstance(item, dict) or idx >= len(translations):
                 continue
             source = str(item.get("source") or "")
-            if not source or _invalid_plan_memory(item):
+            if not source or item.get("status") == GAME_TITLE_STATUS or _invalid_plan_memory(item):
                 continue
             ui_label = item.get("ui_label") is True
             if ui_label and preserves_date(relpath, source, item.get("placeholders") or []):
@@ -1303,6 +1361,7 @@ def importar_renpy(
     file_reports: list[dict] = []
     committed: list[str] = []
     plan_by_key = {entry.get("key"): entry for entry in plan.get("files", []) if isinstance(entry, dict)} if plan else {}
+    titles, title_candidates = _game_title_values(project), _game_title_candidates(project)
     try:
         with log_path.open("w", encoding="utf-8") as log:
             for chave, full in key_to_target.items():
@@ -1314,7 +1373,10 @@ def importar_renpy(
                 if len(t_map[chave]) != len(p_map[chave]):
                     raise ValueError(f"{mapa_arquivos[chave]}: quantidade de traduções e placeholders não corresponde.")
                 items = plan_by_key.get(chave, {}).get("items", [])
-                sources, source_placeholders, speakers = _extract_text_slots(full)
+                title_slots: set[int] = set()
+                sources, source_placeholders, speakers = _extract_text_slots(
+                    full, title_slots=title_slots, titles=titles, title_candidates=title_candidates,
+                )
                 if plan is not None:
                     if (sources != [item.get("source", "") for item in items] or source_placeholders != p_map[chave]
                             or any("speaker" in item and item["speaker"] != speaker
@@ -1322,11 +1384,18 @@ def importar_renpy(
                         raise ValueError(f"{mapa_arquivos[chave]} mudou desde a exportação. Exporte novamente.")
                 if len(sources) != len(t_map[chave]) or source_placeholders != p_map[chave]:
                     raise ValueError(f"Estrutura ou placeholders de {mapa_arquivos[chave]} não correspondem à exportação.")
+                title_slots.update(index for index, item in enumerate(items) if item.get("status") == GAME_TITLE_STATUS)
+                for index in title_slots:
+                    t_map[chave][index] = sources[index]
+                    if items:
+                        items[index]["status"] = GAME_TITLE_STATUS
                 file_warnings: list[str] = []
                 invalid_memory = {index for index, item in enumerate(items) if _invalid_plan_memory(item)}
                 file_warnings.extend(f"{mapa_arquivos[chave]}, item {index + 1}: {MEMORY_FALLBACK_NOTICE}"
                                      for index in sorted(invalid_memory))
                 for index, (source, translation) in enumerate(zip(sources, t_map[chave])):
+                    if index in title_slots:
+                        continue
                     if plan is None:
                         translation = t_map[chave][index] = _repair_translation_text(source, translation)
                     if Counter(_PLACEHOLDER_CODE.findall(source)) != Counter(_PLACEHOLDER_CODE.findall(translation)):
@@ -1346,7 +1415,8 @@ def importar_renpy(
                 staged.append((full, temporary, original_hash))
                 file_log = io.StringIO()
                 skipped = {index for index, item in enumerate(items) if item.get("status") == "skip"}
-                reintegrar(full, t_map[chave], p_map[chave], file_log, output_path=temporary, skipped=skipped)
+                reintegrar(full, t_map[chave], p_map[chave], file_log, output_path=temporary,
+                           skipped=skipped, title_slots=title_slots)
                 output = file_log.getvalue()
                 log.write(output)
                 if "[FALHA DE TAG]" in output:
@@ -1365,7 +1435,7 @@ def importar_renpy(
                                   f"{len(extra)} inesperado(s) {extra[:20]} (índices começam em 0).\n")
                         raise ValueError(f"Nem todas as falas de {mapa_arquivos[chave]} puderam ser aplicadas; consulte o log.")
                 reused = sum(1 for index in applied_indices - invalid_memory if index < len(items) and items[index].get("status") == "memory")
-                file_reports.append({"path": mapa_arquivos[chave], "applied": len(applied_indices), "reused": reused if plan is not None else None,
+                file_reports.append({"path": mapa_arquivos[chave], "applied": len(applied_indices - title_slots), "reused": reused if plan is not None else None,
                                      "memory_fallbacks": len(invalid_memory), "warnings": file_warnings})
             if criar_backup and targets:
                 backup_dir = create_backup_snapshot("renpy", project, workspace, targets)
@@ -1387,7 +1457,7 @@ def importar_renpy(
                 pass
 
     memory_path: Path | None = None
-    if plan is not None:
+    if plan is not None and plan.get("use_translation_memory", True):
         try:
             memory_path = _update_translation_memory_from_import(project, plan, t_map)
         except OSError as exc:

@@ -4,10 +4,12 @@ import shutil
 import unittest
 import uuid
 import os
+import json
 from pathlib import Path
 from unittest.mock import patch
 
 from translator_core.orchestrator import exportar, importar
+from translator_core import renpy_core as core, renpy_editor as editor
 
 
 class RenpyScopeTests(unittest.TestCase):
@@ -109,6 +111,66 @@ class RenpyScopeTests(unittest.TestCase):
         self.assertIn("COMMON OK", content)
         self.assertIn("OPTIONS OK", content)
         self.assertIn("SCREENS OK", content)
+
+    def test_game_title_is_restored_without_using_memory_or_hiding_dialogue(self) -> None:
+        project = self.root / "demo"
+        game = project / "game"
+        folder = game / "tl/portuguese"
+        folder.mkdir(parents=True)
+        title = r'The \"Last\" Game [edition]'
+        (game / "options.rpy").write_text(f'define config.name = _("{title}")\n', encoding="utf-8")
+        options = folder / "options.rpy"
+        options.write_text(f'translate portuguese strings:\n    old "{title}"\n    new "Old translation"\n'
+                           '    old "Created by"\n    new ""\n', encoding="utf-8")
+        (folder / "script.rpy").write_text(f'translate portuguese intro:\n    # e "{title}"\n    e ""\n', encoding="utf-8")
+        for reuse in (True, False):
+            with self.subTest(reuse=reuse):
+                result = core.exportar_renpy(project, self.workspace, use_translation_memory=reuse)
+                self.assertTrue(result.success, result.message)
+                self.assertEqual(result.report["protected_titles"], 1)
+                txt = self.workspace / core.TRANSLATIONS_FILENAME
+                sources = core.carregar_traducoes_global(txt)
+                self.assertEqual(sources["ARQUIVO_000"], ["Created by"])
+                self.assertEqual(sources["ARQUIVO_001"], [r'The \"Last\" Game [PLACEHOLDER_0]'])
+                doc = editor.load_txt(project, "portuguese", self.workspace, txt)
+                self.assertEqual(doc.rows[0].translation, title)
+                self.assertIsNone(doc.rows[0].target)
+                self.assertEqual(editor.row_issues(doc.rows[0], 0, title), [])
+                self.assertIsNotNone(doc.rows[1].target)
+                txt.write_text(txt.read_text(encoding="utf-8-sig").replace("Created by", "Criado por"), encoding="utf-8")
+                applied = core.importar_renpy(project, self.workspace, txt)
+                self.assertTrue(applied.success, applied.message)
+                self.assertIn(f'new "{title}"', options.read_text(encoding="utf-8-sig"))
+                self.assertIn('new "Criado por"', options.read_text(encoding="utf-8-sig"))
+                self.assertIsNone(editor.load_game(project, "portuguese").rows[0].target)
+                memory = core._memory_path_for_project(project)
+                if reuse:
+                    self.assertEqual(len(json.loads(memory.read_bytes())["entries"]), 2)
+                    memory.unlink()
+                else:
+                    self.assertFalse(memory.exists())
+
+    def test_title_from_existing_export_is_not_applied_as_a_translation(self) -> None:
+        project = self.root / "test-folder"
+        game = project / "game"
+        folder = game / "tl/portuguese"
+        folder.mkdir(parents=True)
+        options = folder / "options.rpy"
+        options.write_text('translate portuguese strings:\n    old "First Light"\n    new "Wrong"\n', encoding="utf-8")
+        self.assertTrue(core.exportar_renpy(project, self.workspace).success)
+        txt = self.workspace / core.TRANSLATIONS_FILENAME
+        txt.write_text(txt.read_text(encoding="utf-8-sig").replace("First Light", "Primeira Luz"), encoding="utf-8")
+        (game / "options.rpy").write_text('define config.name = _("First Light")\n', encoding="utf-8")
+        result = core.importar_renpy(project, self.workspace, txt)
+        self.assertTrue(result.success, result.message)
+        self.assertIn('new "First Light"', options.read_text(encoding="utf-8-sig"))
+        self.assertFalse(json.loads(core._memory_path_for_project(project).read_bytes())["entries"])
+        result = exportar("renpy", project, self.root / "fresh", use_translation_memory=False)
+        self.assertTrue(result.success, result.message)
+        txt = Path(result.generated_files[0])
+        self.assertEqual(core.carregar_traducoes_global(txt), {"ARQUIVO_000": []})
+        result = importar("renpy", project, self.root / "fresh", txt, criar_backup=False)
+        self.assertTrue(result.success, result.message)
 
 
 if __name__ == "__main__":

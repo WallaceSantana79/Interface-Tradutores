@@ -94,6 +94,8 @@ Para executar o app distribuído no Linux, rode o binário `InterfaceTradutores`
 4. Em **Tradução automática**, traduzir o TXT exportado com o serviço escolhido; alternativamente, traduzi-lo fora do app.
 5. Em **Importar**, selecionar o TXT traduzido, revisar os avisos e as opções, e importar.
 
+O nome oficial do jogo não entra na tradução quando seu campo é identificável. No Ren'Py, o app protege o título mesmo com a memória desligada e restaura o original na próxima importação. Créditos, diálogos e nomes de itens continuam traduzíveis. Para novas engines, preserve os campos de título no adaptador de extração e de importação, sem tentar adivinhar o título a partir de texto solto.
+
 Na Visão geral, a biblioteca permite adicionar pastas de jogos, alternar entre grade e lista e atualizar a busca. O duplo clique tenta abrir o jogo.
 
 Nos jogos RPG Maker, a biblioteca mostra a geração e, quando identificável, a versão da engine (por exemplo, `RPGM MZ 1.10.0`). Para MV/MZ, o app trabalha com os JSON do jogo. **Instalar overlay de diálogo RPG Maker** é opcional e vem desmarcado. Se uma exportação antiga não passar na validação de quantidade ou placeholders, gere um TXT novo antes de importar.
@@ -141,9 +143,9 @@ O tempo exibido ao final é a soma do tempo ativo das tentativas, sem incluir o 
 
 ### Godot experimental
 
-Selecione **Godot (experimental)** e a pasta com o `.exe` e o `.pck` de mesmo nome. O perfil de **The Collector v0.1.1 (Godot 4.7.2)** cobre 208 entradas verificadas, incluindo menu, prólogo, configurações, controles, tutorial, diálogos e objetivos de missões. A cobertura estendida fica vinculada ao pacote original exato. Não há detecção genérica de diálogos em scripts nem suporte a pacotes criptografados ou embutidos neste piloto.
+Selecione **Godot (experimental)** e a pasta com o `.exe` e o `.pck` de mesmo nome. O perfil de **The Collector v0.1.1 (Godot 4.7.2)** cobre 433 entradas selecionadas, incluindo dificuldade, galeria, pousada, objetivos e mensagens da mansão, prisão, escola e porão, além do menu, prólogo e tutorial. A cobertura estendida fica vinculada ao pacote original exato. Não há detecção genérica de diálogos em scripts nem suporte a pacotes criptografados ou embutidos neste piloto.
 
-Exporte o TXT e traduza manualmente ou use **Exportar e traduzir com Argos**, que abre **Revisão Godot** ao concluir. A revisão oferece busca, regex, filtro por recurso, bloqueios e navegação por linha. Preserve a ordem dos marcadores. Em **Importar**, gere uma cópia jogável separada no workspace Godot. O original fica intacto, e uma referência de revisão acompanha cada cópia. Selecione **English** no jogo para testar os textos em PT-BR.
+Exporte o TXT e traduza manualmente ou use **Exportar + traduzir + gerar cópia**. O fluxo automático usa Argos e pede confirmação para gerar a cópia; a revisão só é necessária se houver bloqueios ou se você quiser editar. A **Revisão Godot** compartilha a busca, substituição, filtros, navegação por linha e painel de avisos das outras engines, com falas vizinhas nos blocos de diálogo reconhecidos. Preserve a ordem dos marcadores. O original fica intacto, e uma referência de revisão acompanha cada cópia. Selecione **English** no jogo para testar os textos em PT-BR.
 
 Para rodar o piloto a partir do código-fonte, use Python 3.14 ou mais recente para ler scripts compactados com Zstandard. O executável inclui esse suporte.
 

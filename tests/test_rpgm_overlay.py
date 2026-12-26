@@ -182,7 +182,7 @@ class RpgmOverlayAndRecursiveTests(unittest.TestCase):
         self.assertIn("rótulo(s)", result.message)
         self.assertTrue(any("2 plugin(s)" in warning for warning in result.warnings))
         src = txt.read_text(encoding="utf-8")
-        for skipped in ("JS logic", "Category: Raw", "Never translate", "Keep me", "Inactive quest"):
+        for skipped in ("JS logic", "Category: Raw", "Never translate", "Keep me", "Inactive quest", "New farm game"):
             self.assertNotIn(skipped, src)
         key = next(key for key, name in json.loads((ws / "rpgm_mapa_arquivos.json").read_bytes()).items()
                    if name == "js/plugins.js")

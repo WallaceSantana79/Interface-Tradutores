@@ -24,7 +24,7 @@ from uuid import uuid4
 from .models import JobResult
 from .renpy_core import EXPORT_PLAN_FILENAME, MAP_FILENAME, PLACEHOLDERS_FILENAME
 from .renpy_ui_terms import UI_TERMS_FILENAME, menu_label
-from . import rpgm_core
+from . import godot_core, rpgm_core
 
 
 TOKEN_RE = re.compile(r'\[PLACEHOLDER_\d+\]|\\[nrt"\\]')
@@ -269,6 +269,10 @@ def _needs_translation(text: str) -> bool:
 def _export_fingerprint(source: Path, provider: str) -> dict[str, str]:
     fingerprint = {}
     names = (EXPORT_PLAN_FILENAME, MAP_FILENAME, PLACEHOLDERS_FILENAME)
+    if source.name == godot_core.TRANSLATIONS_FILENAME:
+        names = (godot_core.PLAN_FILENAME,)
+        if not (source.parent / names[0]).is_file():
+            raise ValueError("Gere uma exportação Godot antes de traduzir.")
     if provider == ARGOS_LOCAL and source.name == "all_translations.txt":
         names += (UI_TERMS_FILENAME,)
     if source.name == rpgm_core.TRANSLATIONS_FILENAME:
@@ -320,6 +324,9 @@ class _Progress:
         result = _validate_result(source, result)
         if self.source.name == rpgm_core.TRANSLATIONS_FILENAME:
             rpgm_core.validate_safe_translation(source, result)
+        if self.source.name == godot_core.TRANSLATIONS_FILENAME:
+            if TOKEN_RE.findall(source) != TOKEN_RE.findall(result):
+                raise ValueError('A tradução Godot alterou a ordem dos marcadores.')
         return result
 
     @classmethod
@@ -477,7 +484,11 @@ class _Progress:
             text = line.rstrip("\r\n")
             contents.append(labels.get(index, self.completed.get(text, text)) + line[len(text):])
         encoding = "utf-8" if self.source.name == rpgm_core.TRANSLATIONS_FILENAME else "utf-8-sig"
-        _write_atomic(output, "".join(contents), encoding=encoding)
+        text = "".join(contents)
+        if self.source.name == godot_core.TRANSLATIONS_FILENAME:
+            plan = json.loads((self.source.parent / godot_core.PLAN_FILENAME).read_bytes())
+            text = godot_core.render_translation(godot_core.read_translation(plan, text))
+        _write_atomic(output, text, encoding=encoding)
         checkpoint_path_for(self.source, self.provider).unlink(missing_ok=True)
         return output
 

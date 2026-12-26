@@ -17,8 +17,7 @@ from functools import partial
 from pathlib import Path
 
 from .models import JobResult
-from .renpy_core import _repair_translation_text
-from .rpgm_core import TRANSLATIONS_FILENAME as RPGM_TRANSLATIONS_FILENAME
+from .renpy_core import TRANSLATIONS_FILENAME as RENPY_TRANSLATIONS_FILENAME, _repair_translation_text
 from .unofficial_translate import (
     ARGOS_LOCAL, GOOGLE_JSON, TOKEN_RE, TranslationCancelled, _CheckpointConflict,
     _Progress, _checkpoint_conflict, _validate_result, checkpoint_path_for,
@@ -318,7 +317,7 @@ def translate_renpy_argos(config: ArgosTranslateConfig) -> JobResult:
         if pending:
             translate = _make_translator(config)
             for results, count in _translate_argos_batches(
-                pending, translate, config.cancel_event, repair_renpy_text=source.name != RPGM_TRANSLATIONS_FILENAME,
+                pending, translate, config.cancel_event, repair_renpy_text=source.name == RENPY_TRANSLATIONS_FILENAME,
             ):
                 recovered += count
                 for text, result in results.items():

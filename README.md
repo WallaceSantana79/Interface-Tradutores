@@ -139,7 +139,15 @@ Falhas temporárias de rede ou respostas HTTP 500/502/503/504 sem prazo de esper
 
 O tempo exibido ao final é a soma do tempo ativo das tentativas, sem incluir o período parado entre elas. O tempo é salvo no checkpoint periodicamente, ao cancelar e em caso de falha; um encerramento inesperado pode perder os segundos desde o último salvamento. Checkpoints anteriores a esse recurso continuam funcionando, mas o tempo das tentativas anteriores não está disponível e será indicado como tal. A contagem de requisições e de recuperações corresponde apenas à última execução.
 
-### Argos offline para Ren'Py e RPG Maker
+### Godot experimental
+
+Selecione **Godot (experimental)** e a pasta com o `.exe` e o `.pck` de mesmo nome. O perfil de **The Collector v0.1.1 (Godot 4.7.2)** cobre 208 entradas verificadas, incluindo menu, prólogo, configurações, controles, tutorial, diálogos e objetivos de missões. A cobertura estendida fica vinculada ao pacote original exato. Não há detecção genérica de diálogos em scripts nem suporte a pacotes criptografados ou embutidos neste piloto.
+
+Exporte o TXT e traduza manualmente ou use **Exportar e traduzir com Argos**, que abre **Revisão Godot** ao concluir. A revisão oferece busca, regex, filtro por recurso, bloqueios e navegação por linha. Preserve a ordem dos marcadores. Em **Importar**, gere uma cópia jogável separada no workspace Godot. O original fica intacto, e uma referência de revisão acompanha cada cópia. Selecione **English** no jogo para testar os textos em PT-BR.
+
+Para rodar o piloto a partir do código-fonte, use Python 3.14 ou mais recente para ler scripts compactados com Zstandard. O executável inclui esse suporte.
+
+### Argos offline para Ren'Py, RPG Maker e Godot
 
 Selecione **Argos (local, experimental)** para traduzir de inglês para português brasileiro. No primeiro uso, o app pede autorização para baixar cerca de 66 MB do [modelo Argos 1.9](https://github.com/argosopentech/argospm-index/blob/main/index.json). O pacote é verificado antes de instalar em `%LOCALAPPDATA%\InterfaceTradutores\models\argos` no Windows. Depois disso, a tradução roda na CPU e não envia falas pela internet. O modelo é derivado do OPUS-MT de Jörg Tiedemann e Santhosh Thottingal (EAMT 2020, CC BY 4.0).
 

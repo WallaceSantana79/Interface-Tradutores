@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .models import JobResult
+from . import godot_core
 from .renpy_core import (
     MAP_FILENAME as RENPY_MAP,
     PLACEHOLDERS_FILENAME as RENPY_PLACEHOLDERS,
@@ -111,6 +112,11 @@ def _validate_project_directory(engine: str, project_dir: Path, renpy_language: 
             return JobResult(False, message)
         data_desc = describe_unity_data_dir(project_dir, data_dir)
         return JobResult(True, f"Pasta Unity válida. Pasta de dados: {data_desc}.", warnings=data_warnings)
+    elif engine == "godot":
+        try:
+            return JobResult(True, f"Godot {godot_core.describe(project_dir)}.")
+        except (OSError, ValueError) as exc:
+            return JobResult(False, str(exc))
     else:
         return JobResult(False, f"Engine não suportada: {engine}")
 
@@ -145,6 +151,8 @@ def exportar(
                              use_translation_memory=rpgm_use_translation_memory)
     if normalized == ENGINE_UNITY:
         return exportar_unity(project, workspace)
+    if normalized == "godot":
+        return godot_core.exportar_godot(project, workspace)
     return JobResult(False, f"Engine não suportada: {engine}")
 
 
@@ -167,6 +175,15 @@ def pre_validar_importacao(
 
     if not translated.exists() or not translated.is_file():
         return JobResult(False, f"Arquivo traduzido inválido: {translated}")
+
+    if normalized == "godot":
+        try:
+            plan = godot_core.read_plan(project, workspace)
+            lines = godot_core.read_translation(plan, translated.read_text(encoding="utf-8-sig"))
+            godot_core.validate_translation(plan, lines)
+            return JobResult(True, "TXT Godot validado.")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return JobResult(False, str(exc))
 
     warnings: list[str] = []
 
@@ -297,6 +314,8 @@ def importar(
             translated_txt_path=translated_txt_path,
             criar_backup=criar_backup,
         )
+    elif normalized == "godot":
+        result = godot_core.importar_godot(Path(project_dir), workspace, Path(translated_txt_path))
     else:
         return JobResult(False, f"Engine não suportada: {engine}")
 
@@ -313,4 +332,6 @@ def translation_filename_for_engine(engine: str) -> str:
         return RPGM_TRANSLATIONS
     if normalized == ENGINE_UNITY:
         return UNITY_TRANSLATIONS
+    if normalized == "godot":
+        return godot_core.TRANSLATIONS_FILENAME
     raise ValueError(f"Engine não suportada: {engine}")

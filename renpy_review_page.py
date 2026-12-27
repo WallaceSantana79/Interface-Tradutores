@@ -241,10 +241,9 @@ class ReviewPage(QWidget):
         top.addWidget(title)
         top.addStretch()
         self.mode = QComboBox()
-        self.mode.addItems(["No jogo", "Antes de importar"])
+        self.mode.addItems(["Antes de gerar a cópia", "Última cópia jogável"] if godot else ["No jogo", "Antes de importar"])
         self.mode.currentIndexChanged.connect(self.switch_mode)
         top.addWidget(self.mode)
-        self.mode.setVisible(not godot)
         self.button(top, "Recarregar lista", self.reload)
         layout.addLayout(top)
         if rpgm:
@@ -419,7 +418,9 @@ class ReviewPage(QWidget):
             self.mode.setCurrentIndex(int(not mode))
             self.mode.blockSignals(was_blocked)
             return
-        if self.rpgm:
+        if self.godot:
+            self.window.load_godot_review()
+        elif self.rpgm:
             self.window.load_rpgm_review_page(bool(mode))
         else:
             self.window.load_review_page(bool(mode))
@@ -510,7 +511,7 @@ class ReviewPage(QWidget):
             self.search.clear()
         self.request = (doc.project, doc.language, self.workspace(), doc.txt)
         previous = self.mode.blockSignals(True)
-        self.mode.setCurrentIndex(int(doc.txt is not None))
+        self.mode.setCurrentIndex(int(doc.archived) if self.godot else int(doc.txt is not None))
         self.mode.blockSignals(previous)
         self.set_mode_controls(doc.txt is not None)
         if self.godot and doc.archived:
@@ -796,6 +797,7 @@ class ReviewPage(QWidget):
             if self.godot:
                 path = godot_editor.save_review(doc, drafts, unique)
                 self.window.translated_input.setText(str(path))
+                self.window.remember_godot_review_txt(path)
                 refreshed = godot_editor.load_txt(doc.project, unique, path)
                 self.window.note_review_txt_save(doc, refreshed, drafts.keys())
                 notices = []

@@ -152,7 +152,7 @@ def exportar(
     if normalized == ENGINE_UNITY:
         return exportar_unity(project, workspace)
     if normalized == "godot":
-        return godot_core.exportar_godot(project, workspace)
+        return godot_core.exportar_godot(project, workspace, use_translation_memory=use_translation_memory)
     return JobResult(False, f"Engine não suportada: {engine}")
 
 
@@ -179,7 +179,7 @@ def pre_validar_importacao(
     if normalized == "godot":
         try:
             plan = godot_core.read_plan(project, workspace)
-            lines = godot_core.read_translation(plan, translated.read_text(encoding="utf-8-sig"))
+            lines = godot_core.read_translation_file(plan, translated)
             godot_core.validate_translation(plan, lines)
             return JobResult(True, "TXT Godot validado.")
         except (OSError, ValueError, KeyError, TypeError) as exc:

@@ -11,11 +11,14 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import godot_memory
 from .models import JobResult
 
 TRANSLATIONS_FILENAME = "godot_translations.txt"
 PLAN_FILENAME = "godot_export_plan.json"
 REVIEW_FILENAME = "godot_review.txt"
+EXPORT_REPORT = "godot_export_report.json"
+IMPORT_REPORT = "godot_import_report.json"
 _HEADER = struct.Struct('<4s5I2Q')
 _ENTRY = struct.Struct('<QQ16sI')
 _BLOCK = re.compile(r'^=== (ARQUIVO_\d+) ===$', re.M)
@@ -48,6 +51,23 @@ _COLLECTOR_MORE_TEXT = {
                    347, 351, 354, 355, 358, 371, 386, 397, 398),
     'basement.gdc': (66, 67, 80, 81, 83, 84, 92, 94, 132, 133, *range(135, 139), *range(140, 144),
                      191, 192, 197, 219, 222, 223, 232),
+}
+_COLLECTOR_QUEST_TEXT = {
+    'prison_story.gdc': (1, *range(3, 7), *range(8, 65)),
+    'prison_events.gdc': tuple(range(10)),
+    'janitor_story.gdc': (1, *range(3, 7), 9, 11, 12, 13, 15, 16, 17, 18, 19, 21, 22),
+    'janitor.gdc': (29, 36, 85, 88, 100, 103, 104),
+    'favor_story.gdc': (1, *range(3, 31), 32, 33),
+    'favor.gdc': (19, 20, 21, 22, 78, 82, 83, 84, 93, 97, 110, 113, 148, 151, 154, 155, 156, 158, 166, 167),
+    'valerie.gdc': (*range(1, 6), *range(7, 12), *range(13, 17), *range(18, 22), *range(23, 28),
+                    *range(29, 33), *range(34, 38), *range(39, 43), *range(44, 48), *range(49, 53), 54, 55),
+    'basement.gdc': (55, 56, 57, 58, 68, 90, 104, 105, 131, 134, 139, 188, 193, 194, 195, 196, 199, 229, 248),
+    'struggle.gdc': (41,),
+}
+_DIALOGUE_TABLES = {
+    'school_story.gdc': {'ARRIVAL', 'FINAL', 'CARDS'},
+    'janitor_story.gdc': {'LOSS'},
+    'favor_story.gdc': {'LOSS'},
 }
 _DISPLAY_TERMS = {
     ('intermission.gdc', 29, 'Easy'): 'Fácil',
@@ -148,6 +168,8 @@ class Script:
     strings: dict[int, tuple[int, int, str]]
     english: list[tuple[int, int]]
     lines: dict[int, int]
+    identifiers: list[str]
+    tokens: list[tuple[int, int, int]]
 
     @classmethod
     def read(cls, raw: bytes):
@@ -225,7 +247,7 @@ class Script:
         for kind, index, line in tokens:
             if kind == 3 and index in strings:
                 lines.setdefault(index, line)
-        return cls(data, strings, english, lines)
+        return cls(data, strings, english, lines, ids, tokens)
 
     def replace(self, translations: dict[int, str]) -> bytes:
         data = bytearray(self.data)
@@ -236,7 +258,7 @@ class Script:
         return struct.pack('<4sII', b'GDSC', 101, 0) + data
 
 
-def _text_entry(value: str, *, protect_layout=False):
+def _text_entry(value: str, *, protect_layout=False, protect_edges=False):
     tokens = []
 
     def protect(match):
@@ -246,11 +268,88 @@ def _text_entry(value: str, *, protect_layout=False):
     pattern = r'\r\n|[\r\n\t]|' + _FORMAT.pattern
     if protect_layout:
         pattern += r'|\|'
+    if protect_edges:
+        pattern += r'|\A +| +\Z'
     protected = re.sub(pattern, protect, value)
     return {'source': value, 'protected': protected, 'tokens': tokens}
 
 
-def _collect(files, digest=None, *, profile=3):
+def _display_literal(value: str, *, collector=False) -> bool:
+    text = value.strip()
+    return (bool(re.search(r'[^\W\d_]', _FORMAT.sub('', text)))
+            and not re.search(r'(?i)(?:res|user|https?)://|[\\/]|^\w+\.(?:gd|png|cfg|sav|tscn)$', text)
+            and not re.fullmatch(r'[A-Za-z]', text)
+            and not (collector and ('the collector' in text.casefold() or text in {'Simon', 'ROXANNE', '●  Valerie'}))
+            and not re.fullmatch(r'[A-Z][A-Z0-9]*_[A-Z0-9_]+', text))
+
+
+def _structured_slots(script: Script, name: str, *, collector=False):
+    tokens = script.tokens
+    identifiers = script.identifiers
+    uses = {}
+    safe = {}
+
+    def ident(token):
+        return identifiers[token[1]] if token[0] in (1, 2) and token[1] < len(identifiers) else ''
+
+    def mark(i, context):
+        kind, index, _ = tokens[i]
+        if kind == 3 and index in script.strings:
+            safe[i] = context
+
+    for i, (kind, index, _) in enumerate(tokens):
+        if kind == 3 and index in script.strings:
+            uses.setdefault(index, []).append(i)
+        if (collector and name == 'dialogue_skip.gdc' and kind == 28 and i > 0 and i + 1 < len(tokens)
+                and ident(tokens[i - 1]) == 'text'):
+            mark(i + 1, 'display')
+        if kind != 77 or not 0 < i < len(tokens) - 2:
+            continue
+        method = ident(tokens[i - 1])
+        if collector and method in {'txt', 'label', 'centered', 'say_msg'} and tokens[i + 2][0] in (79, 78):
+            mark(i + 1, 'display')
+        elif collector and method == 'local' and tokens[i + 2][0] == 79:
+            mark(i + 1, 'display')
+
+    if collector:
+        for i in range(len(tokens) - 4):
+            if (tokens[i][0] != 57 or ident(tokens[i + 1]) not in _DIALOGUE_TABLES.get(name, ())
+                    or tokens[i + 2][0] != 28):
+                continue
+            # Arrays nested in a dialogue table: use the second field of a pair,
+            # never the speaker or the dictionary key. A flat LOSS array is all text.
+            flat = name == 'favor_story.gdc' and ident(tokens[i + 1]) == 'LOSS'
+            depth = 0
+            for j in range(i + 3, len(tokens)):
+                kind = tokens[j][0]
+                if kind in (73, 75):
+                    depth += 1
+                elif kind in (74, 76):
+                    depth -= 1
+                    if depth <= 0:
+                        break
+                elif flat and depth == 1 and kind == 3:
+                    mark(j, 'dialogue')
+                elif (not flat and depth >= 2 and kind == 3 and j >= i + 6
+                      and [token[0] for token in tokens[j - 3:j]] == [73, 3, 79]
+                      and tokens[j + 1][0] == 74):
+                    mark(j, 'dialogue')
+                elif (name == 'school_story.gdc' and depth == 2 and kind == 3 and j >= i + 8
+                      and [token[0] for token in tokens[j - 5:j]] == [73, 3, 79, 3, 79]
+                      and tokens[j + 1][0] == 74):
+                    mark(j, 'dialogue')
+
+    result = []
+    for index, occurrences in uses.items():
+        if not all(i in safe for i in occurrences):
+            continue
+        if _display_literal(script.strings[index][2], collector=collector):
+            context = 'dialogue' if all(safe[i] == 'dialogue' for i in occurrences) else 'display'
+            result.append((index, script.lines[index], context))
+    return result
+
+
+def _collect(files, digest=None, *, profile=5):
     groups = {}
     for name in ('menu.gdc', 'intro.gdc'):
         if name not in files:
@@ -271,6 +370,28 @@ def _collect(files, digest=None, *, profile=3):
                 {'index': index, 'line': script.lines[index], **_text_entry(script.strings[index][2], protect_layout=name == 'estate.gdc')}
                 for index in indices
             )
+        if profile >= 4:
+            for name, indices in _COLLECTOR_QUEST_TEXT.items():
+                script = Script.read(files[name])
+                groups.setdefault(name, []).extend(
+                    {'index': index, 'line': script.lines[index], **_text_entry(script.strings[index][2], protect_layout=True)}
+                    for index in indices
+                )
+    if profile >= 5 and digest == _COLLECTOR_011:
+        for name, raw in files.items():
+            if not name.endswith('.gdc'):
+                continue
+            try:
+                script = Script.read(raw)
+            except (ValueError, IndexError, struct.error):
+                continue
+            known = {row['index'] for row in groups.get(name, ())}
+            for index, line, context in _structured_slots(script, name, collector=digest == _COLLECTOR_011):
+                if index not in known:
+                    groups.setdefault(name, []).append({
+                        'index': index, 'line': line, 'context': context,
+                        **_text_entry(script.strings[index][2], protect_layout=True, protect_edges=True),
+                    })
     return groups
 
 
@@ -278,24 +399,70 @@ def _save_json(path: Path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
 
 
-def _source_text(plan):
-    return ''.join(f'=== {key} ===\n' + '\n\n'.join(row['protected'] for row in file['rows']) + '\n\n'
-                   for key, file in plan['files'].items())
+def pending_indices(file):
+    reused = file.get('reused', {})
+    return [i for i in range(len(file['rows'])) if str(i) not in reused]
 
 
-def exportar_godot(project: Path, workspace: Path) -> JobResult:
+def _export_text(plan):
+    return render_translation({key: [file['rows'][i]['protected'] for i in pending_indices(file)]
+                               for key, file in plan['files'].items()})
+
+
+def _export_report(plan, files):
+    resources = {file['path']: file for file in plan['files'].values()}
+    rows = []
+    for name, file in resources.items():
+        reused = len(file.get('reused', {}))
+        rows.append({'path': name, 'total': len(file['rows']), 'reused': reused, 'new': len(file['rows']) - reused,
+                     'structural': sum('context' in row for row in file['rows'])})
+    return {**{key: sum(row[key] for row in rows) for key in ('total', 'reused', 'new')},
+            'files': rows, 'untouched_scripts': sorted(name for name in files if name.endswith('.gdc') and name not in resources),
+            'unsupported_assets': {ext: sum(name.endswith(ext) for name in files)
+                                   for ext in ('.scn', '.tscn', '.ctex', '.png', '.translation', '.po', '.csv')},
+            'project': plan['project'], 'digest': plan['digest']}
+
+
+def exportar_godot(project: Path, workspace: Path, *, use_translation_memory=True) -> JobResult:
     try:
         pack = find_pack(project)
         _, files, digest = _read_pack(pack)
         groups = _collect(files, digest)
-        plan = {'project': str(project.resolve()), 'pack': pack.name, 'digest': digest, 'profile': 3,
+        plan = {'project': str(project.resolve()), 'pack': pack.name, 'digest': digest, 'profile': 5,
                 'files': {f'ARQUIVO_{i:03d}': {'path': name, 'rows': rows} for i, (name, rows) in enumerate(groups.items())}}
+        warnings = []
+        path = godot_memory.memory_path(project, pack) if use_translation_memory else None
+        plan['use_translation_memory'] = bool(path)
+        if path:
+            try:
+                memory = godot_memory.load(path)
+            except (OSError, ValueError, RecursionError):
+                memory = {}
+                plan['use_translation_memory'] = False
+                warnings.append('A memória Godot não pôde ser lida. Exporte sem reaproveitar ou confira a memória no gerenciador.')
+            for file in plan['files'].values():
+                reused = {}
+                for i, row in enumerate(file['rows']):
+                    value = godot_memory.match(memory, file['path'], row)
+                    if value is None:
+                        continue
+                    try:
+                        validate_row(row, value)
+                    except ValueError:
+                        continue
+                    reused[str(i)] = value
+                if reused:
+                    file['reused'] = reused
+        elif use_translation_memory:
+            warnings.append('Memória desativada para este pacote: o nome do executável não identifica o jogo.')
         workspace.mkdir(parents=True, exist_ok=True)
         txt = workspace / TRANSLATIONS_FILENAME
-        txt.write_text(_source_text(plan), encoding='utf-8-sig')
+        txt.write_text(_export_text(plan), encoding='utf-8-sig')
         _save_json(workspace / PLAN_FILENAME, plan)
-        count = sum(map(len, groups.values()))
-        return JobResult(True, f'Godot experimental: {count} textos em {len(groups)} recursos exportados.', generated_files=[str(txt)])
+        report = _export_report(plan, files)
+        _save_json(workspace / EXPORT_REPORT, report)
+        return JobResult(True, f'Godot experimental: {report["total"]} textos reconhecidos em {len(groups)} recursos.',
+                         warnings=warnings, generated_files=[str(txt)], report=report)
     except (OSError, ValueError, struct.error, IndexError) as exc:
         return JobResult(False, f'Não foi possível exportar Godot: {exc}')
 
@@ -325,7 +492,7 @@ def _display_translation(plan, resource, row, value, automatic):
     return value
 
 
-def read_translation(plan, text, *, automatic=False):
+def read_translation(plan, text, *, automatic=False, full=False):
     text = text.replace('\r\n', '\n').replace('\r', '\n')
     matches = list(_BLOCK.finditer(text))
     if not matches or text[:matches[0].start()].strip() or [m[1] for m in matches] != list(plan['files']):
@@ -335,13 +502,26 @@ def read_translation(plan, text, *, automatic=False):
         end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
         lines = [line for line in text[match.end():end].split('\n') if line.strip()]
         file = plan['files'][match[1]]
-        if len(lines) != len(file['rows']):
-            raise ValueError(f"{file['path']}: {len(lines)} linhas no TXT, {len(file['rows'])} esperadas.")
-        output[match[1]] = [
-            _display_translation(plan, file['path'], row, value, automatic)
-            for row, value in zip(file['rows'], lines, strict=True)
-        ]
+        indices = list(range(len(file['rows']))) if full else pending_indices(file)
+        if len(lines) != len(indices):
+            raise ValueError(f"{file['path']}: {len(lines)} linhas no TXT, {len(indices)} esperadas.")
+        values = {int(i): value for i, value in file.get('reused', {}).items()}
+        values.update((i, _display_translation(plan, file['path'], file['rows'][i], value, automatic))
+                      for i, value in zip(indices, lines, strict=True))
+        output[match[1]] = [values[i] for i in range(len(file['rows']))]
     return output
+
+
+def read_translation_file(plan, txt: Path):
+    return read_translation(plan, txt.read_text(encoding='utf-8-sig'), full=txt.name == REVIEW_FILENAME)
+
+
+def pending_lines(plan, lines):
+    return {key: [lines[key][i] for i in pending_indices(file)] for key, file in plan['files'].items()}
+
+
+def memory_only(plan):
+    return bool(plan['files']) and all(not pending_indices(file) for file in plan['files'].values())
 
 
 def render_translation(lines):
@@ -356,6 +536,31 @@ def save_review(workspace: Path, lines):
         os.replace(tmp, workspace / REVIEW_FILENAME)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def seed_memory_from_copy(project: Path, copy: Path) -> int:
+    """Recover a previously applied translation, not a draft in the workspace."""
+    plan = read_plan(project, copy)
+    pack = find_pack(project)
+    if plan['pack'] != pack.name or not (path := godot_memory.memory_path(project, pack)):
+        raise ValueError('Não foi possível identificar a memória deste jogo.')
+    _, files, digest = _read_pack(pack)
+    profile = plan.get('profile', 1)
+    if profile not in (1, 2, 3, 4, 5) or plan['digest'] != digest:
+        raise ValueError('Selecione a versão original usada para gerar esta cópia.')
+    expected = _collect(files, digest if profile >= 2 else None, profile=profile)
+    if {file['path']: file['rows'] for file in plan['files'].values()} != expected:
+        raise ValueError('A referência da cópia não corresponde ao pacote original.')
+    lines = read_translation(plan, (copy / REVIEW_FILENAME).read_text(encoding='utf-8-sig'), full=True)
+    applied = validate_translation(plan, lines)
+    _, copied, _ = _read_pack(copy / pack.name)
+    for name, values in applied.items():
+        script = Script.read(copied[name])
+        if any(script.strings[index][2] != text for index, text in values.items()):
+            raise ValueError('A referência não corresponde aos textos aplicados na cópia.')
+    for file in plan['files'].values():
+        file.pop('reused', None)
+    return godot_memory.update(path, plan, lines, title=pack.stem)
 
 
 def validate_translation(plan, lines):
@@ -379,18 +584,26 @@ def latest_copy(project: Path, workspace: Path) -> Path | None:
 def importar_godot(project: Path, workspace: Path, txt: Path) -> JobResult:
     try:
         plan = read_plan(project, workspace)
-        lines = read_translation(plan, txt.read_text(encoding='utf-8-sig'))
+        lines = read_translation_file(plan, txt)
         translations = validate_translation(plan, lines)
         pack = find_pack(project)
         header, files, digest = _read_pack(pack)
         if plan['pack'] != pack.name or plan['digest'] != digest:
             raise ValueError('O pacote original mudou. Exporte novamente.')
         profile = plan.get('profile', 1)
-        if profile not in (1, 2, 3):
+        if profile not in (1, 2, 3, 4, 5):
             raise ValueError('Versão do plano Godot não suportada.')
         expected = _collect(files, digest if profile >= 2 else None, profile=profile)
         if {file['path']: file['rows'] for file in plan['files'].values()} != expected:
             raise ValueError('O plano não corresponde às entradas originais do pacote.')
+        report_rows = [
+            {'path': file['path'], 'applied': len(file['rows']),
+             'reused': sum(lines[key][int(i)] == value for i, value in file.get('reused', {}).items()),
+             'changed': sum(value != row['source'] for value, row in zip(translations[file['path']].values(), file['rows'], strict=True))}
+            for key, file in plan['files'].items()
+        ]
+        report = {**{key: sum(row[key] for row in report_rows) for key in ('applied', 'reused', 'changed')},
+                  'files': report_rows, 'warnings': []}
         for name, replacements in translations.items():
             files[name] = Script.read(files[name]).replace(replacements)
         root = translated_root(project, workspace)
@@ -412,8 +625,19 @@ def importar_godot(project: Path, workspace: Path, txt: Path) -> JobResult:
             (pending / REVIEW_FILENAME).write_text(render_translation(lines), encoding='utf-8-sig')
             _save_json(pending / PLAN_FILENAME, plan)
             target = root / ('ptbr-' + Path(temporary).name.removeprefix('staging-'))
+            report['copy'] = str(target)
+            _save_json(pending / IMPORT_REPORT, report)
             pending.rename(target)
+        if plan.get('use_translation_memory') and (path := godot_memory.memory_path(project, pack)):
+            try:
+                report['saved'] = godot_memory.update(path, plan, lines, title=pack.stem)
+            except (OSError, ValueError, TypeError, AttributeError, RecursionError) as exc:
+                report['warnings'].append(f'Cópia criada, mas a memória não pôde ser atualizada: {exc}')
+        try:
+            _save_json(target / IMPORT_REPORT, report)
+        except OSError as exc:
+            report['warnings'].append(f'Não foi possível atualizar o relatório: {exc}')
         return JobResult(True, f'Cópia Godot criada sem alterar o original:\n{target}',
-                         generated_files=[str(target / executable.name)], report={'copy': str(target)})
+                         warnings=report['warnings'], generated_files=[str(target / executable.name)], report=report)
     except (OSError, ValueError, KeyError, TypeError, struct.error, IndexError) as exc:
         return JobResult(False, f'Não foi possível importar Godot: {exc}')

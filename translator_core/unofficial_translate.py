@@ -487,7 +487,8 @@ class _Progress:
         text = "".join(contents)
         if self.source.name == godot_core.TRANSLATIONS_FILENAME:
             plan = json.loads((self.source.parent / godot_core.PLAN_FILENAME).read_bytes())
-            text = godot_core.render_translation(godot_core.read_translation(plan, text, automatic=True))
+            lines = godot_core.read_translation(plan, text, automatic=True)
+            text = godot_core.render_translation(godot_core.pending_lines(plan, lines))
         _write_atomic(output, text, encoding=encoding)
         checkpoint_path_for(self.source, self.provider).unlink(missing_ok=True)
         return output

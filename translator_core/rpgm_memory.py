@@ -67,8 +67,8 @@ def has_memory(project: Path) -> bool:
     return False
 
 
-def list_memories() -> list[RenpyTranslationMemoryInfo]:
-    root = memory_root().resolve()
+def list_memories(*, root: Path | None = None) -> list[RenpyTranslationMemoryInfo]:
+    root = (root or memory_root()).resolve()
     result = []
     for path in sorted(root.glob("*.json"), key=lambda path: path.name.casefold()):
         if path.is_symlink() or not path.is_file():
@@ -94,35 +94,36 @@ def list_memories() -> list[RenpyTranslationMemoryInfo]:
     return result
 
 
-def _managed_path(path: Path) -> Path:
+def _managed_path(path: Path, *, root: Path | None = None) -> Path:
+    root = (root or memory_root()).resolve()
     resolved = path.resolve()
-    if path.is_symlink() or resolved.parent != memory_root().resolve() or resolved.suffix.lower() != ".json":
-        raise ValueError("A memória selecionada não pertence à pasta oficial RPG Maker.")
+    if path.is_symlink() or resolved.parent != root or resolved.suffix.lower() != ".json":
+        raise ValueError("A memória selecionada não pertence à pasta oficial da engine.")
     if not resolved.is_file():
-        raise FileNotFoundError(f"Memória RPG Maker não encontrada: {resolved}")
+        raise FileNotFoundError(f"Memória não encontrada: {resolved}")
     return resolved
 
 
-def backup_memory(path: Path, destination: str | Path) -> Path:
-    source = _managed_path(path)
+def backup_memory(path: Path, destination: str | Path, *, root: Path | None = None) -> Path:
+    source = _managed_path(path, root=root)
     target = Path(destination)
     if target.suffix.lower() != ".json":
         target = target.with_suffix(".json")
-    if target.resolve().parent in (memory_root().resolve(), translation_memory_root().resolve()):
+    if target.resolve().parent in tuple(memory_root().resolve().with_name(engine) for engine in ("renpy", "rpgm", "godot")):
         raise ValueError("Escolha uma pasta fora das memórias do aplicativo para salvar a cópia.")
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, target)
     return target
 
 
-def delete_memory(path: Path) -> None:
-    _managed_path(path).unlink()
+def delete_memory(path: Path, *, root: Path | None = None) -> None:
+    _managed_path(path, root=root).unlink()
 
 
 def _read_payload(path: Path) -> dict:
     payload = json.loads(path.read_bytes())
     if not isinstance(payload, dict) or payload.get("version") != 1 or not isinstance(payload.get("entries"), dict):
-        raise ValueError("Formato de memória RPG Maker inválido.")
+        raise ValueError("Formato de memória inválido.")
     return payload
 
 

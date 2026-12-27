@@ -93,7 +93,7 @@ from translator_core.renpy_editor import ReviewIssue, load_txt, review_helper_st
 from translator_core.renpy_language_menu import apply_menu_patches, find_menu_patches
 from translator_core.renpy_diagnostics import console_state, lint_invocation, lint_reports_folder, set_console
 from renpy_review_page import ReviewPage, choose_issue
-from translator_core import godot_core, godot_editor
+from translator_core import godot_core, godot_editor, godot_memory
 from translator_core.renpy_mods import MODS, RenpyMod, mod_state, renpy_game_folder, set_mod_enabled
 from translator_core.renpy_prepare import detectar_versao_renpy, detectar_executavel_jogo, abrir_processo_jogo, executar_unren_em_pasta, listar_launchers, selecionar_launcher_compativel, aplicar_force_language
 
@@ -209,20 +209,30 @@ class LibraryScanWorker(QObject):
 class ExportWorker(QObject):
     finished = Signal(object)
 
-    def __init__(self, engine: str, project: str, reuse: bool, language: str = "portuguese", allow_identity_conflict: bool = False, excluded_folders: list[str] | None = None, *, plugin_labels: bool = False) -> None:
+    def __init__(self, engine: str, project: str, reuse: bool, language: str = "portuguese", allow_identity_conflict: bool = False, excluded_folders: list[str] | None = None, *, plugin_labels: bool = False, godot_seed: Path | None = None) -> None:
         super().__init__()
         self.engine, self.project, self.reuse = engine, project, reuse
         self.language = language
         self.allow_identity_conflict = allow_identity_conflict
         self.excluded_folders = excluded_folders or []
         self.plugin_labels = plugin_labels
+        self.godot_seed = godot_seed
 
     def run(self) -> None:
         try:
+            seed_note = None
+            if self.godot_seed is not None:
+                try:
+                    count = godot_core.seed_memory_from_copy(Path(self.project), self.godot_seed)
+                    seed_note = f"Traduções recuperadas da cópia anterior: {count}."
+                except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError, godot_core.struct.error) as exc:
+                    seed_note = f"A cópia anterior não pôde alimentar a memória: {exc}"
             result = exportar(self.engine, self.project, preview_workspace_root(), use_translation_memory=self.reuse,
                               renpy_language=self.language, allow_identity_conflict=self.allow_identity_conflict,
                               renpy_excluded_folders=self.excluded_folders, rpgm_safe_only=self.engine == "rpgm",
                               rpgm_plugin_labels=self.plugin_labels, rpgm_use_translation_memory=self.reuse)
+            if seed_note:
+                result.warnings.insert(0, seed_note)
         except Exception as exc:
             from translator_core.models import JobResult
             result = JobResult(False, f"Falha na exportação: {exc}")
@@ -698,8 +708,8 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(self.stack, 1)
         layout.addWidget(content, 1)
         self.engine_combo.currentIndexChanged.connect(self.refresh_engine_workflow)
-        self.project_input.textChanged.connect(self.refresh_export_context)
         self.project_input.textChanged.connect(lambda: self.translated_input.clear() if self.engine_combo.currentData() == "godot" else None)
+        self.project_input.textChanged.connect(self.refresh_export_context)
         self.refresh_engine_workflow()
         self.show_page(0)
 
@@ -865,6 +875,8 @@ class MainWindow(QMainWindow):
             memory = (translation_memory_root() / f"{_memory_game_key(path)}.json").is_file() if engine == "renpy" else False
             if engine == "rpgm":
                 memory = rpgm_memory.has_memory(path)
+            elif engine == "godot":
+                memory = godot_memory.has_memory(path)
             status = "Traduzido neste app" if entry.get("translated") else "Tradução não confirmada"
             if engine == "godot":
                 status = "Cópia piloto disponível" if godot_core.latest_copy(path, self.godot_workspace()) else "Tradução experimental"
@@ -876,7 +888,7 @@ class MainWindow(QMainWindow):
                 "name": path.name,
                 "engine": f"{engine.upper()}  {version or ''}".strip(),
                 "status": status,
-                "memory": "" if engine == "godot" else f"Memória: {'sim' if memory else 'não'}",
+                "memory": f"Memória: {'sim' if memory else 'não'}",
                 "color": {"renpy": "#cf70a7", "rpgm": "#5c95c9", "unity": "#df8a43"}.get(engine, "#999999"),
             })
             item.setToolTip(str(path))
@@ -1051,6 +1063,9 @@ class MainWindow(QMainWindow):
         self.rpgm_memory_button = QPushButton("Gerenciar memórias RPG Maker")
         self.rpgm_memory_button.clicked.connect(lambda: self.open_memory_manager("rpgm"))
         memory_actions.addWidget(self.rpgm_memory_button)
+        self.godot_memory_button = QPushButton("Gerenciar memórias Godot")
+        self.godot_memory_button.clicked.connect(lambda: self.open_memory_manager("godot"))
+        memory_actions.addWidget(self.godot_memory_button)
         memory_actions.addStretch()
         layout.addLayout(memory_actions)
         self.rpgm_memory_status = QLabel()
@@ -1105,6 +1120,9 @@ class MainWindow(QMainWindow):
         self.rpgm_export_report_button = QPushButton("Ver cobertura da exportação")
         self.rpgm_export_report_button.clicked.connect(lambda: self.show_rpgm_report(importing=False))
         layout.addWidget(self.rpgm_export_report_button, alignment=Qt.AlignLeft)
+        self.godot_export_report_button = QPushButton("Ver cobertura Godot")
+        self.godot_export_report_button.clicked.connect(lambda: self.show_godot_report(importing=False))
+        layout.addWidget(self.godot_export_report_button, alignment=Qt.AlignLeft)
         self.open_export_button = QPushButton("Abrir TXT gerado")
         self.open_export_button.setEnabled(False)
         self.open_export_button.clicked.connect(self.open_export)
@@ -1334,12 +1352,12 @@ class MainWindow(QMainWindow):
         unavailable = version in RGSS_VERSIONS and bool(vxace_validation_message(Path(raw), version))
         current = self._has_current_export() and not unavailable
         renpy_export = current and engine == "renpy"
-        has_progress = current and engine in ("renpy", "rpgm") and checkpoint_path_for(self.generated_path, self._recovery_provider()).is_file()
+        has_progress = current and engine in ("renpy", "rpgm", "godot") and checkpoint_path_for(self.generated_path, self._recovery_provider()).is_file()
         self.argos_reuse_google.setEnabled(not busy and bool(renpy_export and checkpoint_path_for(self.generated_path).is_file()))
         self.restore_translation_button.setEnabled(not busy and not unavailable and not current and bool(self.settings.value(f"translation/last_{engine}_export")))
         self.export_pending_button.setEnabled(not busy and has_progress)
         self.import_pending_button.setEnabled(not busy and has_progress)
-        self.translate_button.setEnabled(not busy and current and not self._rpgm_memory_only())
+        self.translate_button.setEnabled(not busy and current and not self._rpgm_memory_only() and not self._godot_memory_only())
         self.auto_button.setEnabled(not busy and not unavailable and bool(raw))
 
     def restore_translation_export(self) -> None:
@@ -1353,15 +1371,17 @@ class MainWindow(QMainWindow):
                 raise ValueError
             if not Path(project).is_dir() or not source.is_file():
                 raise ValueError
+            if engine == "godot":
+                godot_core.read_plan(Path(project), source.parent)
             provider = next((candidate for candidate in (self._recovery_provider(), *CHECKPOINT_PROVIDERS)
                              if candidate in ENGINE_PROVIDERS[engine] and checkpoint_path_for(source, candidate).is_file()), None)
             if provider is None:
                 raise ValueError
-        except (TypeError, ValueError):
+        except (OSError, KeyError, TypeError, ValueError):
             QMessageBox.warning(self, "Exportação salva", "Não encontrei o projeto, o TXT ou o progresso salvo. Selecione o jogo e exporte novamente.")
             return
         self.project_input.setText(project)
-        self.export_engine, self.export_project, self.export_language = engine, project, language
+        self.export_engine, self.export_project, self.export_language = engine, project, "" if engine == "godot" else language
         self.generated_path = source
         self.translated_input.clear()
         self.automatic_flow = False
@@ -1406,6 +1426,7 @@ class MainWindow(QMainWindow):
         if result.success:
             self.automatic_flow = False
             self.translated_input.setText(result.generated_files[0])
+            self.remember_godot_review_txt(result.generated_files[0])
             QMessageBox.information(self, "TXT preparado", result.message + "\n\nO arquivo já está selecionado na tela Importar.")
         else:
             QMessageBox.warning(self, "Pendências", result.message)
@@ -1419,7 +1440,7 @@ class MainWindow(QMainWindow):
             self.automatic_flow = False
             QMessageBox.warning(self, "Tradução local", "Exporte os textos do projeto selecionado antes de iniciar a tradução.")
             return
-        if self._rpgm_memory_only():
+        if self._rpgm_memory_only() or self._godot_memory_only():
             self.show_page(PAGE_IMPORT)
             return
         provider = self.translation_provider.currentData()
@@ -1553,6 +1574,7 @@ class MainWindow(QMainWindow):
         self.translation_status.setText("\n".join([result.message, *result.warnings]))
         if result.success and result.generated_files:
             self.translated_input.setText(result.generated_files[0])
+            self.remember_godot_review_txt(result.generated_files[0])
             if self.automatic_flow:
                 provider = getattr(self, "active_translation_provider", None)
                 if provider in (ARGOS_LOCAL, CHROME_LOCAL):
@@ -1713,6 +1735,9 @@ class MainWindow(QMainWindow):
         self.rpgm_import_report_button = QPushButton("Ver relatório da importação")
         self.rpgm_import_report_button.clicked.connect(lambda: self.show_rpgm_report(importing=True))
         layout.addWidget(self.rpgm_import_report_button, alignment=Qt.AlignLeft)
+        self.godot_import_report_button = QPushButton("Ver relatório da cópia Godot")
+        self.godot_import_report_button.clicked.connect(lambda: self.show_godot_report(importing=True))
+        layout.addWidget(self.godot_import_report_button, alignment=Qt.AlignLeft)
         tools_row = QHBoxLayout()
         self.backup_manager_button = QPushButton("Backups Ren'Py")
         self.backup_manager_button.clicked.connect(self.open_renpy_backups)
@@ -2382,6 +2407,70 @@ class MainWindow(QMainWindow):
     def godot_workspace(self) -> Path:
         return engine_workspace_dir("godot", preview_workspace_root())
 
+    def godot_report_path(self, importing: bool) -> Path | None:
+        raw = self.project_input.text().strip()
+        if not raw:
+            return None
+        project, workspace = Path(raw).resolve(), self.godot_workspace()
+        try:
+            if importing:
+                copy = godot_core.latest_copy(project, workspace)
+                path = copy / godot_core.IMPORT_REPORT if copy else None
+            else:
+                godot_core.read_plan(project, workspace)
+                path = workspace / godot_core.EXPORT_REPORT
+            return path if path and path.is_file() else None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def show_godot_report(self, *, importing: bool) -> None:
+        path = self.godot_report_path(importing)
+        if not path:
+            return
+        try:
+            report = json.loads(path.read_bytes())
+            if importing:
+                labels = (("Conferidos", "applied"), ("Alterados", "changed"), ("Da memória", "reused"))
+            else:
+                labels = (("Reconhecidos", "total"), ("No TXT", "new"), ("Da memória", "reused"))
+            summary = " · ".join(f"{label}: {report[key]}" for label, key in labels)
+            rows = [tuple(str(item[key]) for _, key in labels) + (item["path"],) for item in report["files"]]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            QMessageBox.warning(self, "Relatório Godot", str(exc))
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Relatório da cópia Godot" if importing else "Cobertura Godot")
+        dialog.resize(760, 520)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(summary))
+        table = QTableWidget(len(rows), len(labels) + 1)
+        table.setHorizontalHeaderLabels([label for label, _ in labels] + ["Recurso"])
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.horizontalHeader().setStretchLastSection(True)
+        for row, values in enumerate(rows):
+            for column, value in enumerate(values):
+                table.setItem(row, column, QTableWidgetItem(value))
+        layout.addWidget(table, 1)
+        notes = list(report.get("warnings", []))
+        if not importing:
+            count = sum(item.get("structural", 0) for item in report["files"])
+            notes.append(f"Detectados por estrutura: {count}. Não é uma estimativa de todos os textos do jogo.")
+            assets = ", ".join(f"{amount} {ext}" for ext, amount in report.get("unsupported_assets", {}).items() if amount)
+            if assets:
+                notes.append("Recursos fora do extrator (não necessariamente contêm texto): " + assets)
+            if untouched := report.get("untouched_scripts"):
+                notes.append("Scripts sem entradas selecionadas: " + ", ".join(untouched))
+        if notes:
+            view = QPlainTextEdit("\n\n".join(notes))
+            view.setReadOnly(True)
+            view.setMaximumHeight(115)
+            layout.addWidget(view)
+        button = QPushButton("Abrir relatório JSON")
+        button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))))
+        layout.addWidget(button, alignment=Qt.AlignLeft)
+        dialog.exec()
+        dialog.deleteLater()
+
     def _recover_godot_export(self, *, activate=True) -> bool:
         raw = self.project_input.text().strip()
         workspace = self.godot_workspace()
@@ -2390,23 +2479,52 @@ class MainWindow(QMainWindow):
             return False
         project = Path(raw).resolve()
         try:
-            godot_core.read_plan(project, workspace)
+            plan = godot_core.read_plan(project, workspace)
         except (OSError, ValueError, KeyError, TypeError):
             return False
         if activate and not self._has_current_export():
             self.export_engine, self.export_project, self.export_language = "godot", str(project), ""
             self.generated_path = source
             self.refresh_export_context()
+        if activate and not self.translated_input.text().strip():
+            if draft := self.godot_review_draft():
+                self.translated_input.setText(str(draft))
+            elif godot_core.memory_only(plan):
+                self.translated_input.setText(str(source))
         return True
 
     def _build_godot_review_page(self) -> QWidget:
         self.godot_review = ReviewPage(self, godot=True)
         return self.godot_review
 
+    def remember_godot_review_txt(self, path) -> None:
+        if self.engine_combo.currentData() != "godot" or not self._has_current_export():
+            return
+        plan = self.godot_workspace() / godot_core.PLAN_FILENAME
+        try:
+            fingerprint = hashlib.sha256(plan.read_bytes()).hexdigest()
+            self.settings.setValue("godot/review draft", json.dumps([fingerprint, str(Path(path).resolve())]))
+        except OSError:
+            pass
+
+    def godot_review_draft(self) -> Path | None:
+        if not self._has_current_export() or self.export_engine != "godot":
+            return None
+        try:
+            fingerprint, raw = json.loads(self.settings.value("godot/review draft", "[]"))
+            plan = self.godot_workspace() / godot_core.PLAN_FILENAME
+            path = Path(raw)
+            if fingerprint == hashlib.sha256(plan.read_bytes()).hexdigest() and path.is_file():
+                return path
+        except (OSError, TypeError, ValueError):
+            pass
+        return None
+
     def load_godot_review(self) -> None:
         raw = self.project_input.text().strip()
+        archived = bool(self.godot_review.mode.currentIndex())
         self.godot_review.load(None, force=True)
-        self.godot_review.status.setText("Selecione o projeto Godot e exporte os textos para começar.")
+        self.godot_review.status.setText("Selecione um projeto Godot para começar.")
         if not raw:
             return
         project = Path(raw).resolve()
@@ -2414,14 +2532,19 @@ class MainWindow(QMainWindow):
         current = self._recover_godot_export()
         workspace = self.godot_workspace()
         try:
-            if current and selected and Path(selected).is_file():
-                doc = godot_editor.load_txt(project, workspace, Path(selected))
-            elif copy := godot_core.latest_copy(project, workspace):
-                archived = not current or godot_core.read_plan(project, copy) != godot_core.read_plan(project, workspace)
-                doc = godot_editor.load_txt(project, copy, copy / godot_core.REVIEW_FILENAME, archived=archived)
+            if archived:
+                copy = godot_core.latest_copy(project, workspace)
+                if not copy:
+                    self.godot_review.status.setText("Ainda não há uma cópia jogável. Use «Antes de gerar a cópia» para revisar o TXT.")
+                    return
+                doc = godot_editor.load_txt(project, copy, copy / godot_core.REVIEW_FILENAME, archived=True)
             elif current:
-                doc = godot_editor.load_txt(project, workspace, self.generated_path)
+                draft = Path(selected) if selected and Path(selected).is_file() else self.godot_review_draft()
+                doc = godot_editor.load_txt(project, workspace, draft or self.generated_path)
+                if draft and not selected:
+                    self.translated_input.setText(str(draft))
             else:
+                self.godot_review.status.setText("Exporte os textos para começar a revisão ou abra a última cópia jogável.")
                 return
         except (OSError, ValueError, KeyError, TypeError) as exc:
             self.godot_review.status.setText(str(exc))
@@ -2479,13 +2602,13 @@ class MainWindow(QMainWindow):
                        self.force_language_check, self.renpy_language_menu_button, self.argos_reuse_google, self.renpy_settings,
                        self.memory_count_card, self.phrase_count_card):
             widget.setVisible(renpy)
-        self.reuse_check.setVisible(engine in ("renpy", "rpgm"))
-        memory_engine = "RPG Maker" if engine == "rpgm" else "Ren'Py"
+        self.reuse_check.setVisible(engine in ("renpy", "rpgm", "godot"))
+        memory_engine = {"rpgm": "RPG Maker", "godot": "Godot"}.get(engine, "Ren'Py")
         self.reuse_check.setText(f"Reaproveitar traduções anteriores ({memory_engine})")
         self.rpgm_overlay_check.setVisible(engine == "rpgm")
         self.rpgm_backup_button.setVisible(engine == "rpgm")
         self.rpgm_export_hint.setVisible(engine == "rpgm")
-        recovery = engine in ("renpy", "rpgm")
+        recovery = engine in ("renpy", "rpgm", "godot")
         for widget in (self.restore_translation_button, self.export_pending_button, self.import_pending_button):
             widget.setVisible(recovery)
         self.rpgm_memory_button.setVisible(engine == "rpgm")
@@ -2498,7 +2621,7 @@ class MainWindow(QMainWindow):
             self.translation_status.clear()
             self.import_status.clear()
         self.nav_buttons[PAGE_GODOT_REVIEW].setVisible(godot)
-        self.nav_buttons[PAGE_MEMORY].setVisible(not godot)
+        self.nav_buttons[PAGE_MEMORY].setVisible(True)
         self.godot_project_status.setVisible(godot)
         self.godot_import_hint.setVisible(godot)
         self.godot_review_button.setVisible(godot)
@@ -2508,8 +2631,7 @@ class MainWindow(QMainWindow):
         self.rpgm_review_button.setVisible(engine == "rpgm")
         if ((not renpy and self.stack.currentIndex() == PAGE_REVIEW)
                 or (engine != "rpgm" and self.stack.currentIndex() == PAGE_RPGM_REVIEW)
-                or (not godot and self.stack.currentIndex() == PAGE_GODOT_REVIEW)
-                or (godot and self.stack.currentIndex() == PAGE_MEMORY)):
+                or (not godot and self.stack.currentIndex() == PAGE_GODOT_REVIEW)):
             self.show_page(PAGE_PROJECT)
         providers = ENGINE_PROVIDERS[engine]
         key = "translation/provider" if renpy else f"translation/provider/{engine}"
@@ -2547,8 +2669,9 @@ class MainWindow(QMainWindow):
         self.rpgm_version_status.setVisible(bool(version))
         self.nav_buttons[PAGE_RPGM_REVIEW].setVisible(is_rpgm and not unsupported)
         self.rpgm_backup_button.setVisible(is_rpgm and not unsupported)
-        self.reuse_check.setVisible(self.engine_combo.currentData() == "renpy" or (is_rpgm and not unsupported))
+        self.reuse_check.setVisible(self.engine_combo.currentData() == "renpy" or is_godot or (is_rpgm and not unsupported))
         self.rpgm_memory_button.setVisible(is_rpgm and not unsupported)
+        self.godot_memory_button.setVisible(is_godot)
         self.rpgm_overlay_check.setVisible(is_rpgm and not unsupported)
         if self.rpgm_overlay_check.property("rgssProject") != (raw if legacy else ""):
             self.rpgm_overlay_check.setProperty("rgssProject", raw if legacy else "")
@@ -2565,7 +2688,7 @@ class MainWindow(QMainWindow):
         plugin_project = report_project
         self.plugin_labels_check.setText("Incluir rótulos Ruby reconhecidos" if legacy else "Incluir textos de plugins compatíveis")
         self.plugin_labels_details.setText("Ver cobertura dos scripts Ruby" if legacy else "Ver cobertura dos plugins")
-        self.refresh_export_memory_preference(report_project)
+        self.refresh_export_memory_preference(str(Path(raw).resolve()) if is_godot and raw else report_project)
         if plugin_project != self.plugin_labels_project:
             self.plugin_labels_project = plugin_project
             self.plugin_label_coverage = (inspect_rgss_scripts(Path(plugin_project)) if legacy else inspect_rpgm_plugin_labels(plugin_project)) if plugin_project else None
@@ -2593,6 +2716,9 @@ class MainWindow(QMainWindow):
                                  (self.rpgm_import_report_button, RPGM_IMPORT_REPORT)):
             button.setVisible(bool(report_project))
             button.setEnabled(bool(report_project and (self.rpgm_review_workspace() / filename).is_file()))
+        for button, importing in ((self.godot_export_report_button, False), (self.godot_import_report_button, True)):
+            button.setVisible(is_godot)
+            button.setEnabled(bool(is_godot and self.godot_report_path(importing)))
         for widget in (self.open_export_button, self.open_export_folder_button, self.split_button, self.join_button):
             widget.setEnabled(current)
         if self.import_thread is None:
@@ -2606,27 +2732,33 @@ class MainWindow(QMainWindow):
         self.update_translation_recovery()
 
     def refresh_export_memory_preference(self, project: str | None) -> None:
-        if project != self.memory_preference_project or project is None:
+        engine = self.engine_combo.currentData()
+        identity = (engine, project)
+        if identity != getattr(self, "memory_preference_identity", None):
+            self.memory_preference_identity = identity
             self.memory_preference_project = project
             checked = self.renpy_reuse_preference
-            if project:
-                checked = self.settings.value(f"rpgm/memory/{self.project_settings_key(project)}", True, type=bool)
+            if engine in ("rpgm", "godot"):
+                checked = (self.settings.value(f"{engine}/memory/{self.project_settings_key(project)}", True, type=bool)
+                           if project else True)
             previous = self.reuse_check.blockSignals(True)
             self.reuse_check.setChecked(checked)
             self.reuse_check.blockSignals(previous)
-        self.rpgm_memory_available = bool(project and rpgm_memory.has_memory(Path(project)))
+        memory = godot_memory if engine == "godot" else rpgm_memory
+        self.rpgm_memory_available = bool(project and memory.has_memory(Path(project)))
         self.update_rpgm_memory_status()
 
     def save_rpgm_memory_preference(self, checked: bool) -> None:
-        if self.engine_combo.currentData() == "renpy":
+        engine = self.engine_combo.currentData()
+        if engine == "renpy":
             self.renpy_reuse_preference = checked
-        elif self.memory_preference_project:
+        elif engine in ("rpgm", "godot") and self.memory_preference_project:
             key = self.project_settings_key(self.memory_preference_project)
-            self.settings.setValue(f"rpgm/memory/{key}", checked)
+            self.settings.setValue(f"{engine}/memory/{key}", checked)
         self.update_rpgm_memory_status()
 
     def update_rpgm_memory_status(self) -> None:
-        rpgm = self.engine_combo.currentData() == "rpgm"
+        available = self.engine_combo.currentData() in ("rpgm", "godot")
         if not self.reuse_check.isChecked():
             message = "Desativada: esta exportação não reaproveita nem atualiza a memória."
         elif self.rpgm_memory_available:
@@ -2634,7 +2766,15 @@ class MainWindow(QMainWindow):
         else:
             message = "A memória será criada após a primeira importação com traduções aplicadas."
         self.rpgm_memory_status.setText(message)
-        self.rpgm_memory_status.setVisible(rpgm)
+        self.rpgm_memory_status.setVisible(available)
+
+    def _godot_memory_only(self) -> bool:
+        if self.export_engine != "godot" or not self._has_current_export():
+            return False
+        try:
+            return godot_core.memory_only(godot_core.read_plan(Path(self.export_project), self.generated_path.parent))
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
 
     def _rpgm_memory_only(self) -> bool:
         if self.export_engine != "rpgm" or not self._has_current_export():
@@ -2846,6 +2986,7 @@ class MainWindow(QMainWindow):
         if path:
             self.translated_input.setText(path)
             self.try_restore_import_export()
+            self.remember_godot_review_txt(path)
 
     def try_restore_import_export(self) -> None:
         translated = self.translated_input.text().strip()
@@ -2974,6 +3115,11 @@ class MainWindow(QMainWindow):
         if self.export_engine == "rpgm" and result.report:
             summary.append(f"Conferidos: {result.report['applied']}; alterados: {result.report['changed']}; "
                            f"da memória: {result.report['reused']}.")
+        if self.export_engine == "godot" and result.report:
+            summary.append(f"Conferidos: {result.report['applied']}; alterados: {result.report['changed']}; "
+                           f"da memória: {result.report['reused']}.")
+            if result.report.get("saved"):
+                summary.append(f"Novas traduções salvas na memória: {result.report['saved']}.")
         if result.success:
             if self.review_import_key is not None:
                 self.review_acknowledged.pop(self.review_import_key, None)
@@ -3012,6 +3158,10 @@ class MainWindow(QMainWindow):
                     lines.append(f"{entry['path']}: {entry['applied']} aplicada(s), {reuse_text} da memória")
                 lines.append("\nRelatório completo: " + str(self.review_workspace() / "renpy_import_report.json"))
                 self.import_result_sections.append((f"Por arquivo ({len(result.report['files'])})", "\n".join(lines)))
+            if self.export_engine == "godot" and result.report.get("files"):
+                lines = [f"{entry['path']}: {entry['applied']} conferido(s), {entry['changed']} alterado(s), "
+                         f"{entry['reused']} da memória" for entry in result.report["files"]]
+                self.import_result_sections.append(("Por recurso", "\n".join(lines)))
             self.import_status.setText(f"Importação concluída. Avisos registrados: {warning_count}.")
             self.remember_project(self.export_project, self.export_engine, translated=self.export_engine != "godot")
             self.refresh_export_context()
@@ -3443,8 +3593,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "RPG Maker", unsupported)
             return
         reuse = self.reuse_check.isChecked()
-        if engine == "rpgm" and reuse and rpgm_memory.has_memory(Path(project)):
-            choice = self.confirm_rpgm_memory()
+        memories = {"rpgm": rpgm_memory, "godot": godot_memory}.get(engine)
+        if memories and reuse and memories.has_memory(Path(project)):
+            choice = self.confirm_rpgm_memory() if engine == "rpgm" else self.confirm_rpgm_memory("Godot")
             if choice is None:
                 self.automatic_flow = False
                 return
@@ -3463,6 +3614,14 @@ class MainWindow(QMainWindow):
         if engine == "unity":
             selected = self.unity_tables.currentData() if getattr(self, "unity_tables_project", None) == str(Path(project).resolve()) else ""
             set_unity_selected_table_for_project(project, selected or None)
+        godot_seed = None
+        if engine == "godot" and reuse and not godot_memory.has_memory(Path(project)):
+            godot_seed = godot_core.latest_copy(Path(project), workspace)
+            if godot_seed and QMessageBox.question(
+                self, "Memória Godot", "Aproveitar os textos da última cópia jogável para iniciar a memória?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
+            ) != QMessageBox.Yes:
+                godot_seed = None
         self.export_engine = engine
         self.export_language = self.language_input.text().strip() if engine == "renpy" else ""
         if engine == "renpy":
@@ -3476,7 +3635,7 @@ class MainWindow(QMainWindow):
         self.open_export_button.setEnabled(False)
         self.open_export_folder_button.setEnabled(False)
         self.generated_path = None
-        if self.export_engine in ("renpy", "rpgm"):
+        if self.export_engine in ("renpy", "rpgm", "godot"):
             self.settings.remove(f"translation/last_{self.export_engine}_export")
         self.export_status.setText("Exportando textos. Aguarde...")
         self.translation_status.setText("Exportando textos. Aguarde...")
@@ -3485,6 +3644,7 @@ class MainWindow(QMainWindow):
         self.export_worker = ExportWorker(
             self.export_engine, project, reuse, self.export_language, bool(identity_conflict), excluded,
             plugin_labels=engine == "rpgm" and self.plugin_labels_check.isChecked(),
+            godot_seed=godot_seed,
         )
         self.export_worker.moveToThread(self.export_thread)
         self.export_thread.started.connect(self.export_worker.run)
@@ -3496,8 +3656,8 @@ class MainWindow(QMainWindow):
         self.refresh_export_context()
         self.export_thread.start()
 
-    def confirm_rpgm_memory(self) -> bool | None:
-        dialog = QMessageBox(QMessageBox.Question, "Memória RPG Maker",
+    def confirm_rpgm_memory(self, engine_name="RPG Maker") -> bool | None:
+        dialog = QMessageBox(QMessageBox.Question, f"Memória {engine_name}",
                              "Há traduções salvas para este jogo. Quer reaproveitá-las nesta exportação?",
                              QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, self)
         dialog.setTextFormat(Qt.PlainText)
@@ -3527,12 +3687,14 @@ class MainWindow(QMainWindow):
             return
         self.generated_path = engine_workspace_dir(self.export_engine, preview_workspace_root()) / translation_filename_for_engine(self.export_engine)
         self.export_project = self.pending_export_project
-        if self.export_engine in ("renpy", "rpgm"):
+        if self.export_engine in ("renpy", "rpgm", "godot"):
             self.settings.setValue(f"translation/last_{self.export_engine}_export", self._translation_scope())
+        if self.export_engine == "godot":
+            self.settings.remove("godot/review draft")
         self.translated_input.setText(str(self.generated_path) if self.export_engine not in ("rpgm", "godot") else "")
-        if self._rpgm_memory_only():
+        if self._rpgm_memory_only() or self._godot_memory_only():
             self.translated_input.setText(str(self.generated_path))
-        if self.export_engine == "rpgm" and result.report:
+        if self.export_engine in ("rpgm", "godot") and result.report:
             result.message += (f" Total: {result.report['total']}; reaproveitados: {result.report['reused']}; "
                                f"para traduzir: {result.report['new']}.")
             if not result.report["new"]:
@@ -3570,7 +3732,15 @@ class MainWindow(QMainWindow):
             return
         if self.automatic_flow:
             counts = expected_new_counts_from_plan(self.generated_path.parent) if self.export_engine == "renpy" else None
-            if self._rpgm_memory_only() or (counts is not None and sum(counts.values()) == 0):
+            if self._godot_memory_only():
+                def confirm_godot_copy():
+                    if QMessageBox.question(self, "Memória Godot", "Todos os textos vieram da memória. Gerar a cópia jogável?",
+                                            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+                        self.start_import()
+                    else:
+                        self.automatic_flow = False
+                self.export_thread.finished.connect(lambda: QTimer.singleShot(0, confirm_godot_copy))
+            elif self._rpgm_memory_only() or (counts is not None and sum(counts.values()) == 0):
                 self.export_thread.finished.connect(lambda: QTimer.singleShot(0, self.start_import))
             else:
                 self.export_thread.finished.connect(lambda: QTimer.singleShot(0, self.start_local_translation))
@@ -3636,6 +3806,7 @@ class MainWindow(QMainWindow):
         self.memory_engine = QComboBox()
         self.memory_engine.addItem("Ren'Py", "renpy")
         self.memory_engine.addItem("RPG Maker", "rpgm")
+        self.memory_engine.addItem("Godot", "godot")
         self.memory_engine.currentIndexChanged.connect(self.refresh_memory_table)
         filters.addWidget(self.memory_engine)
         filters.addStretch()
@@ -3748,12 +3919,16 @@ class MainWindow(QMainWindow):
             self.refresh_memory_table()
 
     def memory_folder(self) -> Path:
-        return rpgm_memory.memory_root() if self.memory_engine.currentData() == "rpgm" else translation_memory_root()
+        memory = self.memory_store()
+        return memory.memory_root() if memory else translation_memory_root()
+
+    def memory_store(self):
+        return {"rpgm": rpgm_memory, "godot": godot_memory}.get(self.memory_engine.currentData())
 
     def refresh_memory_table(self, *_args, renpy_memories=None) -> None:
         try:
-            if self.memory_engine.currentData() == "rpgm":
-                self.memory_rows = rpgm_memory.list_memories()
+            if memory := self.memory_store():
+                self.memory_rows = memory.list_memories()
             else:
                 self.memory_rows = list_translation_memories() if renpy_memories is None else renpy_memories
         except OSError as exc:
@@ -3820,7 +3995,8 @@ class MainWindow(QMainWindow):
         if not filename:
             return
         try:
-            backup = rpgm_memory.backup_memory if self.memory_engine.currentData() == "rpgm" else backup_translation_memory
+            memory_store = self.memory_store()
+            backup = memory_store.backup_memory if memory_store else backup_translation_memory
             backup_path = backup(memory.path, filename)
         except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "Salvar cópia", str(exc))
@@ -3848,7 +4024,8 @@ class MainWindow(QMainWindow):
         if answer != QMessageBox.Yes:
             return
         try:
-            delete = rpgm_memory.delete_memory if self.memory_engine.currentData() == "rpgm" else delete_translation_memory
+            memory_store = self.memory_store()
+            delete = memory_store.delete_memory if memory_store else delete_translation_memory
             delete(memory.path)
         except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "Excluir memória", str(exc))

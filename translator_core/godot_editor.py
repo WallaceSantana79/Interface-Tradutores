@@ -41,7 +41,8 @@ def load_txt(project: Path, workspace: Path, txt: Path, *, archived=False):
     txt = txt.resolve()
     data = txt.read_bytes()
     text = data.decode('utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
-    lines = core.read_translation(plan, text)
+    full = txt.name == core.REVIEW_FILENAME
+    lines = core.read_translation(plan, text, full=full)
     doc = GodotDocument(project, 'Godot · cópia arquivada' if archived else 'Godot', txt,
                         originals={txt: data}, plan=plan, lines=lines, archived=archived)
     blocks = list(core._BLOCK.finditer(text))
@@ -53,11 +54,17 @@ def load_txt(project: Path, workspace: Path, txt: Path, *, archived=False):
         end = blocks[block_index + 1].start() if block_index + 1 < len(blocks) else len(text)
         line_start = text.count('\n', 0, block.end()) + 1
         positions = [n for n, line in enumerate(text[block.end():end].split('\n'), line_start) if line.strip()]
-        for i, (entry, value, position) in enumerate(zip(file['rows'], lines[key], positions, strict=True)):
-            dialogue = (name == 'intro.gdc' and i < 6 or name == 'contact.gdc' and i < 8
-                        or name == 'kitney.gdc' and i < 18 or name == 'story.gdc')
-            doc.rows.append(GodotRow(name, entry['line'], entry['source'], value, None if archived else txt,
-                                     txt_line=position, protected_source=entry['protected'], placeholders=tuple(entry['tokens']),
+        pending = core.pending_indices(file)
+        by_index = dict(zip(range(len(file['rows'])) if full else pending, positions, strict=True))
+        for i, (entry, value) in enumerate(zip(file['rows'], lines[key], strict=True)):
+            dialogue = (entry.get('context') == 'dialogue'
+                        or name == 'intro.gdc' and i < 6 or name == 'contact.gdc' and i < 8
+                        or name == 'kitney.gdc' and i < 18 or name in {
+                            'story.gdc', 'prison_story.gdc', 'prison_events.gdc', 'janitor_story.gdc', 'favor_story.gdc', 'valerie.gdc',
+                        })
+            editable = not archived
+            doc.rows.append(GodotRow(name, entry['line'], entry['source'], value, txt if editable else None,
+                                     txt_line=by_index.get(i) if editable else None, protected_source=entry['protected'], placeholders=tuple(entry['tokens']),
                                      block='dialogue' if dialogue else 'strings', location=f'Entrada {i + 1}'))
             doc.entries.append((key, i))
     return doc

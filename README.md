@@ -143,9 +143,13 @@ O tempo exibido ao final é a soma do tempo ativo das tentativas, sem incluir o 
 
 ### Godot experimental
 
-Selecione **Godot (experimental)** e a pasta com o `.exe` e o `.pck` de mesmo nome. O perfil de **The Collector v0.1.1 (Godot 4.7.2)** cobre 433 entradas selecionadas, incluindo dificuldade, galeria, pousada, objetivos e mensagens da mansão, prisão, escola e porão, além do menu, prólogo e tutorial. A cobertura estendida fica vinculada ao pacote original exato. Não há detecção genérica de diálogos em scripts nem suporte a pacotes criptografados ou embutidos neste piloto.
+Selecione **Godot (experimental)** e a pasta com o `.exe` e o `.pck` de mesmo nome. O perfil de **The Collector v0.1.1 (Godot 4.7.2)** cobre 709 entradas em 24 recursos. A extração por estrutura reconhece grupos de diálogos e chamadas de exibição desse pacote, sem traduzir identificadores ou constantes compartilhadas com usos não reconhecidos. Use **Ver cobertura Godot** para conferir o que entrou no TXT e os recursos fora do extrator. A cobertura estendida exige o pacote original exato. Não há extração genérica de todo jogo Godot, OCR, nem suporte a pacotes criptografados ou embutidos neste piloto.
 
 Exporte o TXT e traduza manualmente ou use **Exportar + traduzir + gerar cópia**. O fluxo automático usa Argos e pede confirmação para gerar a cópia; a revisão só é necessária se houver bloqueios ou se você quiser editar. A **Revisão Godot** compartilha a busca, substituição, filtros, navegação por linha e painel de avisos das outras engines, com falas vizinhas nos blocos de diálogo reconhecidos. Preserve a ordem dos marcadores. O original fica intacto, e uma referência de revisão acompanha cada cópia. Selecione **English** no jogo para testar os textos em PT-BR.
+
+Na revisão, use **Antes de gerar a cópia** para editar e salvar o TXT, inclusive se você recusou gerar a cópia no fluxo automático. O app lembra o TXT selecionado para a exportação atual. **Última cópia jogável** abre o resultado aplicado para consulta. A cópia só é necessária para jogar com a tradução; o app não substitui o pacote original.
+
+**Reaproveitar traduções anteriores (Godot)** salva traduções após gerar uma cópia verificada. Nas próximas exportações, o TXT inclui apenas o que está pendente; se tudo vier da memória, a cópia é gerada sem rodar o Argos. É possível corrigir textos reaproveitados na revisão e aplicar as correções ao gerar outra cópia. Se o jogo já tinha uma cópia traduzida neste app, a exportação pode iniciar a memória com ela, após verificar se corresponde ao pacote original. Use **Memórias → Godot** para abrir, salvar uma cópia ou excluir a memória. **Ver relatório da cópia Godot** mostra, por recurso, os textos aplicados, alterados e reaproveitados.
 
 Para rodar o piloto a partir do código-fonte, use Python 3.14 ou mais recente para ler scripts compactados com Zstandard. O executável inclui esse suporte.
 

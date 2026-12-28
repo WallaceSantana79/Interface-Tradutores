@@ -59,6 +59,10 @@ _WARNING_COLORS = ("#ffe3a2", "#34270c")
 _DRAFT_COLORS = ("#c8e5f8", "#12344b")
 
 
+def _issue_location_key(issue):
+    return issue.file, issue.row, issue.reason, issue.blocking
+
+
 class ReviewRows(QAbstractTableModel):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -157,9 +161,10 @@ class IssueModel(QAbstractTableModel):
         super().__init__(parent)
         self.items = []
 
-    def refresh(self, items, doc, seen):
+    def refresh(self, items, doc, seen, *, resolved=None):
         self.beginResetModel()
         self.items, self.doc, self.seen = items, doc, seen
+        self.resolved = resolved or set()
         self.endResetModel()
 
     def rowCount(self, parent=QModelIndex()):
@@ -172,12 +177,15 @@ class IssueModel(QAbstractTableModel):
         if not index.isValid():
             return None
         issue = self.items[index.row()]
+        resolved = issue in self.resolved
         if role in (Qt.BackgroundRole, Qt.ForegroundRole):
-            colors = _BLOCKER_COLORS if issue.blocking else _WARNING_COLORS if issue.identity not in self.seen else None
+            colors = (_DRAFT_COLORS if resolved else _BLOCKER_COLORS if issue.blocking
+                      else _WARNING_COLORS if issue.identity not in self.seen else None)
             return QColor(colors[role == Qt.ForegroundRole]) if colors else None
         if role not in (Qt.DisplayRole, Qt.ToolTipRole):
             return None
-        kind = "Bloqueio" if issue.blocking else "Visto" if issue.identity in self.seen else "Aviso"
+        kind = ("Corrigido no rascunho" if resolved else "Bloqueio" if issue.blocking
+                else "Visto" if issue.identity in self.seen else "Aviso")
         location = issue.file
         if issue.row is not None:
             row = self.doc.rows[issue.row]
@@ -187,7 +195,10 @@ class IssueModel(QAbstractTableModel):
                 location += f" (TXT:{row.txt_line})"
             if getattr(row, "location", ""):
                 location += f" · {row.location}"
-        return f"{kind} · {location}\n{issue.reason}"
+        detail = f"{kind} · {location}\n{issue.reason}"
+        if resolved and role == Qt.ToolTipRole:
+            detail += "\nA correção ainda não foi salva."
+        return detail
 
 
 class ReviewLoader(QObject):
@@ -223,6 +234,7 @@ class ReviewPage(QWidget):
         self.session_issues = []
         self.saved_issues = []
         self.issues = []
+        self.draft_resolved_issues = set()
         self.seen = set()
         self.selected_row = None
         self.loading_editor = False
@@ -444,6 +456,7 @@ class ReviewPage(QWidget):
         self.selected_row = None
         self.selection_changed(QModelIndex())
         self.issues = []
+        self.draft_resolved_issues.clear()
         self.issue_model.refresh([], None, set())
         self.save_button.setEnabled(False)
         txt = bool(args[3]) if args else self.mode.currentIndex() == 1
@@ -639,9 +652,16 @@ class ReviewPage(QWidget):
         self.seen = self.window.review_seen_for(doc) if doc.txt and not self.rpgm else set()
         drafts = self.model.drafts
         self.issues = [*self.session_issues, *(issue for issue in self.saved_issues if issue.row not in drafts)]
+        draft_issues = {}
+        validator = godot_editor.row_issues if self.godot else rpgm_editor.row_issues if self.rpgm else row_issues
         for index, text in drafts.items():
-            validator = godot_editor.row_issues if self.godot else rpgm_editor.row_issues if self.rpgm else row_issues
-            self.issues.extend(validator(doc.rows[index], index, text))
+            issues = validator(doc.rows[index], index, text)
+            self.issues.extend(issues)
+            draft_issues.update((_issue_location_key(issue), issue) for issue in issues)
+        self.draft_resolved_issues = {
+            issue for issue in self.saved_issues if issue.row in drafts
+            and _issue_location_key(issue) not in draft_issues
+        }
         self.model.alerts = {issue.row for issue in self.issues if issue.row is not None}
         self.model.blockers = {issue.row for issue in self.issues if issue.blocking and issue.row is not None}
         self.refresh_issue_list()
@@ -650,16 +670,25 @@ class ReviewPage(QWidget):
 
     def refresh_issue_list(self):
         previous = self.issue_list.currentIndex()
-        selected = self.issue_model.items[previous.row()] if previous.isValid() else None
-        items = [issue for issue in self.issues if issue.blocking] if self.only_blocking.isChecked() else self.issues
-        self.issue_model.refresh(items, self.model.doc, self.seen)
-        if selected is not None and selected in items:
-            self.issue_list.setCurrentIndex(self.issue_model.index(items.index(selected), 0))
+        selected = _issue_location_key(self.issue_model.items[previous.row()]) if previous.isValid() else None
+        active = dict.fromkeys(_issue_location_key(issue) for issue in self.saved_issues)
+        active.update((_issue_location_key(issue), issue) for issue in self.issues)
+        active.update((_issue_location_key(issue), issue) for issue in self.draft_resolved_issues)
+        items = [issue for issue in active.values() if issue is not None]
+        if self.only_blocking.isChecked():
+            items = [issue for issue in items if issue.blocking]
+        self.issue_model.refresh(items, self.model.doc, self.seen, resolved=self.draft_resolved_issues)
+        if selected is not None:
+            for index, issue in enumerate(items):
+                if _issue_location_key(issue) == selected:
+                    self.issue_list.setCurrentIndex(self.issue_model.index(index, 0))
+                    break
 
     def mark_one(self):
         index = self.issue_list.currentIndex().row()
         items = self.issue_model.items
-        if 0 <= index < len(items) and not items[index].blocking and self.model.doc.txt:
+        if (0 <= index < len(items) and items[index] not in self.draft_resolved_issues
+                and not items[index].blocking and self.model.doc.txt):
             self.seen.add(items[index].identity)
             self.refresh_issues()
 

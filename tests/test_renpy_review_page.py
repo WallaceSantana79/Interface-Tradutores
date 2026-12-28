@@ -153,15 +153,26 @@ class ReviewPageTests(unittest.TestCase):
         page = self.page
         page.show_document(load_txt(project, "portuguese", ws, txt), warnings_only=True)
         self.assertIn(0, page.model.alerts)
+        original = page.issue_model.items[0]
+        page.issue_list.setCurrentIndex(page.issue_model.index(0, 0))
+        page.translation.clear()
+        page.refresh_issues()
+        self.assertEqual(page.issue_model.items[0], original)
+        self.assertIn("Corrigido no rascunho", page.issue_model.index(0, 0).data())
+        self.assertTrue(any(issue.blocking for issue in page.issues))
         page.translation.setPlainText("Tradução corrigida e revisada.")
         # Run the same refresh triggered by the validation debounce timer.
         page.refresh_issues()
         self.assertNotIn(0, page.model.alerts)
+        self.assertEqual(page.issue_model.items, [original])
+        self.assertEqual(page.issue_list.currentIndex().row(), 0)
+        self.assertIn(original.reason, page.issue_model.index(0, 0).data())
         self.assertEqual(page.selected_row, 0)
         self.assertEqual(page.proxy.rowCount(), 1)
         self.assertIn("rascunho", page.count.text())
         self.assertTrue(page.save())
         self.assertEqual(page.proxy.rowCount(), 0)
+        self.assertFalse(page.issue_model.items)
         self.assertFalse(page.model.drafts)
         self.assertIn("Tradução corrigida e revisada.", txt.read_text(encoding="utf-8-sig"))
 
@@ -181,11 +192,14 @@ class ReviewPageTests(unittest.TestCase):
         page = self.window.rpgm_review_page
         page.show_document(rpgm_editor.load_txt(project, "", ws, txt), blocking_only=True)
         self.assertEqual(page.selected_row, 1)
+        original = page.issue_model.items[0]
         page.translation.setPlainText("Recupera [PLACEHOLDER_0] PV.")
         page.refresh_issues()
         self.assertEqual(page.selected_row, 1)
         self.assertNotIn(1, page.model.alerts)
         self.assertNotIn(1, page.model.blockers)
+        self.assertIn(original, page.issue_model.items)
+        self.assertIn("Corrigido no rascunho", page.issue_model.index(0, 0).data())
         self.assertIn("rascunho", page.count.text())
         page.focus_row(2)
         self.app.processEvents()
@@ -197,6 +211,7 @@ class ReviewPageTests(unittest.TestCase):
         self.assertEqual(page.translation.toPlainText(), "Recupera [PLACEHOLDER_0] PV.")
         self.assertTrue(page.save())
         self.assertEqual(page.proxy.rowCount(), 1)
+        self.assertNotIn(original, page.issue_model.items)
         self.assertFalse(page.proxy.mapFromSource(page.model.index(1, 0)).isValid())
         self.assertTrue(page.only_blocking.isChecked())
 

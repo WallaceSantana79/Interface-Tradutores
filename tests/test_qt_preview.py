@@ -659,9 +659,22 @@ class PreviewExportTests(unittest.TestCase):
                     window.restore_translation_export()
                     self.assertEqual(window.project_input.text(), str(project))
                     self.assertTrue(window.export_pending_button.isEnabled())
+                    self.assertTrue(window.open_pending_txt_button.isHidden())
+                    self.assertTrue(window.open_pending_folder_button.isHidden())
                     with patch("qt_preview.QMessageBox.information"):
                         window.export_translation_pending()
                     pending, = workspace.glob("all_translations.pendencias-*.txt")
+                    self.assertFalse(window.open_pending_txt_button.isHidden())
+                    self.assertFalse(window.open_pending_folder_button.isHidden())
+                    with patch("qt_preview.QDesktopServices.openUrl", return_value=True) as open_url:
+                        window.open_pending_txt_button.click()
+                        window.open_pending_folder_button.click()
+                    self.assertEqual([call.args[0].toLocalFile() for call in open_url.call_args_list],
+                                     [pending.as_posix(), workspace.as_posix()])
+                    window.project_input.setText(str(root / "Outro jogo"))
+                    self.assertTrue(window.open_pending_txt_button.isHidden())
+                    window.project_input.setText(str(project))
+                    self.assertFalse(window.open_pending_txt_button.isHidden())
                     translated = root / "pendencias.pt.txt"
                     translated.write_text(pending.read_text(encoding="utf-8-sig").replace("Goodbye.", "Adeus."), encoding="utf-8-sig")
                     with patch("qt_preview.QMessageBox.information"), patch("qt_preview.QFileDialog.getOpenFileName", return_value=(str(translated), "")), patch.object(window, "start_import") as start_import:
@@ -670,6 +683,8 @@ class PreviewExportTests(unittest.TestCase):
                     start_import.assert_not_called()
                     self.assertEqual(window.translated_input.text(), str(output))
                     self.assertFalse(window.import_pending_button.isEnabled())
+                    self.assertTrue(window.open_pending_txt_button.isHidden())
+                    self.assertTrue(window.open_pending_folder_button.isHidden())
                     self.assertEqual(script.read_bytes(), original)
                     result = importar_renpy(project, workspace, output)
                     self.assertTrue(result.success, result.message)

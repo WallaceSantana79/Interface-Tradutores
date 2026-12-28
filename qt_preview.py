@@ -616,6 +616,7 @@ class MainWindow(QMainWindow):
         self.import_after_translation = False
         self.automatic_flow = False
         self.generated_path: Path | None = None
+        self.pending_txt: tuple[str, str, Path] | None = None
         self.export_project: str | None = None
         self.export_engine: str | None = None
         self.export_language = "portuguese"
@@ -1254,6 +1255,15 @@ class MainWindow(QMainWindow):
         pending_actions.addWidget(self.import_pending_button)
         pending_actions.addStretch()
         layout.addLayout(pending_actions)
+        pending_links = QHBoxLayout()
+        self.open_pending_txt_button = QPushButton("Abrir TXT das pendências")
+        self.open_pending_txt_button.clicked.connect(lambda: self.open_pending_export(folder=False))
+        pending_links.addWidget(self.open_pending_txt_button)
+        self.open_pending_folder_button = QPushButton("Abrir pasta das pendências")
+        self.open_pending_folder_button.clicked.connect(lambda: self.open_pending_export(folder=True))
+        pending_links.addWidget(self.open_pending_folder_button)
+        pending_links.addStretch()
+        layout.addLayout(pending_links)
         self.update_translation_recovery()
         go_import = QPushButton("Continuar para importação")
         go_import.clicked.connect(lambda: self.show_page(PAGE_IMPORT))
@@ -1357,6 +1367,10 @@ class MainWindow(QMainWindow):
         self.restore_translation_button.setEnabled(not busy and not unavailable and not current and bool(self.settings.value(f"translation/last_{engine}_export")))
         self.export_pending_button.setEnabled(not busy and has_progress)
         self.import_pending_button.setEnabled(not busy and has_progress)
+        pending = self.current_pending_txt() if has_progress else None
+        for button in (self.open_pending_txt_button, self.open_pending_folder_button):
+            button.setVisible(bool(pending and pending.is_file()))
+            button.setEnabled(not busy)
         self.translate_button.setEnabled(not busy and current and not self._rpgm_memory_only() and not self._godot_memory_only())
         self.auto_button.setEnabled(not busy and not unavailable and bool(raw))
 
@@ -1398,6 +1412,23 @@ class MainWindow(QMainWindow):
             return None
         return self.generated_path
 
+    def current_pending_txt(self) -> Path | None:
+        if self.pending_txt and self._has_current_export():
+            scope, provider, path = self.pending_txt
+            if scope == self._translation_scope() and provider == self._recovery_provider():
+                return path
+        return None
+
+    def open_pending_export(self, *, folder: bool) -> None:
+        path = self.current_pending_txt()
+        if path is None or not path.is_file():
+            self.update_translation_recovery()
+            QMessageBox.warning(self, "Pendências", "Não encontrei o TXT das pendências. Exporte as pendências novamente.")
+            return
+        target = path.parent if folder else path
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
+            QMessageBox.warning(self, "Pendências", f"Não foi possível abrir:\n{target}")
+
     def export_translation_pending(self) -> None:
         source = self._source_for_pending()
         if source is None:
@@ -1405,7 +1436,8 @@ class MainWindow(QMainWindow):
         result = export_pending_renpy(source, scope=self._translation_scope(), provider=self._recovery_provider())
         self.translation_status.setText(result.message)
         if result.success:
-            self.pending_translation_folder = str(source.parent)
+            self.pending_txt = (self._translation_scope(), self._recovery_provider(), Path(result.generated_files[0]))
+            self.update_translation_recovery()
             QMessageBox.information(self, "Pendências exportadas", result.message + "\n\nTraduza esse arquivo e use «Carregar pendências traduzidas». Se gerar outra cópia, use somente a mais recente.")
         else:
             QMessageBox.warning(self, "Pendências", result.message)
@@ -1414,7 +1446,8 @@ class MainWindow(QMainWindow):
         source = self._source_for_pending()
         if source is None:
             return
-        path, _ = QFileDialog.getOpenFileName(self, "Selecione o TXT de pendências traduzidas", getattr(self, "pending_translation_folder", str(source.parent)), "Arquivos de texto (*.txt)")
+        pending = self.current_pending_txt()
+        path, _ = QFileDialog.getOpenFileName(self, "Selecione o TXT de pendências traduzidas", str(pending.parent if pending else source.parent), "Arquivos de texto (*.txt)")
         if not path:
             return
         provider = self._recovery_provider()
@@ -1425,6 +1458,7 @@ class MainWindow(QMainWindow):
         self.translation_status.setText(result.message)
         if result.success:
             self.automatic_flow = False
+            self.pending_txt = None
             self.translated_input.setText(result.generated_files[0])
             self.remember_godot_review_txt(result.generated_files[0])
             QMessageBox.information(self, "TXT preparado", result.message + "\n\nO arquivo já está selecionado na tela Importar.")
@@ -3635,6 +3669,7 @@ class MainWindow(QMainWindow):
         self.open_export_button.setEnabled(False)
         self.open_export_folder_button.setEnabled(False)
         self.generated_path = None
+        self.pending_txt = None
         if self.export_engine in ("renpy", "rpgm", "godot"):
             self.settings.remove(f"translation/last_{self.export_engine}_export")
         self.export_status.setText("Exportando textos. Aguarde...")

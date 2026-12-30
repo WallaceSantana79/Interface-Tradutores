@@ -498,6 +498,10 @@ def _manual_header(token: str, index: int) -> str:
     return f"=== ARQUIVO_{token}{index:08d} ==="
 
 
+def _manual_export_path(source: Path, token: str) -> Path:
+    return source.with_name(f"{source.stem}.pendencias-{token}.txt")
+
+
 def export_pending_renpy(source: Path, *, scope: str = "", provider: str = GOOGLE_JSON) -> JobResult:
     try:
         state = _Progress.load(source, scope, provider)
@@ -506,7 +510,7 @@ def export_pending_renpy(source: Path, *, scope: str = "", provider: str = GOOGL
             return JobResult(False, "Não há falas pendentes para exportar.")
         token = f"{uuid4().int % 10**12:012d}"
         indices = [state.first_line[text] for text in pending]
-        target = source.with_name(f"{source.stem}.pendencias-{token}.txt")
+        target = _manual_export_path(source, token)
         contents = "".join(f"{_manual_header(token, index)}\n{text}\n\n" for index, text in zip(indices, pending))
         state.assert_current()
         _write_atomic(target, contents, encoding="utf-8-sig")
@@ -553,7 +557,16 @@ def import_pending_renpy(source: Path, translated: Path, *, scope: str = "", pro
             state.record(text, result)
         state.manual = None
         output = state.finish()
-        return JobResult(True, f"TXT completo preparado em:\n{output}\nNenhum arquivo do jogo foi alterado.", generated_files=[str(output)])
+        message = f"TXT completo preparado em:\n{output}\nNenhum arquivo do jogo foi alterado."
+        warnings = []
+        exported = _manual_export_path(source, token)
+        try:
+            if exported.is_file() and not exported.is_symlink():
+                exported.unlink()
+                message += "\nO TXT de pendências gerado pelo app foi removido."
+        except OSError as exc:
+            warnings.append(f"O TXT completo foi salvo, mas não foi possível remover as pendências: {exc}")
+        return JobResult(True, message, warnings=warnings, generated_files=[str(output)])
     except (OSError, ValueError) as exc:
         return JobResult(False, f"Não foi possível importar as pendências: {exc}")
 

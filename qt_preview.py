@@ -158,6 +158,21 @@ def argos_model_path() -> Path:
     return preview_workspace_root().parent / "models" / "argos" / MODEL_ID
 
 
+def detect_project_engine(project: Path) -> str | None:
+    if (project / "renpy").is_dir() and (project / "game").is_dir():
+        return "renpy"
+    if ((project / "www" / "data" / "System.json").is_file()
+            or (project / "data" / "System.json").is_file() or detectar_versao_rpgm(project)):
+        return "rpgm"
+    if any(p.is_dir() and p.name.lower().endswith("_data") for p in project.iterdir()):
+        return "unity"
+    try:
+        godot_core.describe(project)
+    except ValueError:
+        return None
+    return "godot"
+
+
 def scan_game_folders(folders: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
     found: list[tuple[str, str]] = []
     warnings: list[str] = []
@@ -172,21 +187,8 @@ def scan_game_folders(folders: list[str]) -> tuple[list[tuple[str, str]], list[s
             try:
                 if not child.is_dir() or child.is_symlink():
                     continue
-                if (child / "renpy").is_dir() and (child / "game").is_dir():
-                    engine = "renpy"
-                elif (child / "www" / "data" / "System.json").is_file() or (child / "data" / "System.json").is_file():
-                    engine = "rpgm"
-                elif detectar_versao_rpgm(child):
-                    engine = "rpgm"
-                elif any(p.is_dir() and p.name.lower().endswith("_data") for p in child.iterdir()):
-                    engine = "unity"
-                else:
-                    try:
-                        godot_core.describe(child)
-                    except ValueError:
-                        continue
-                    engine = "godot"
-                found.append((str(child.resolve()), engine))
+                if engine := detect_project_engine(child):
+                    found.append((str(child.resolve()), engine))
             except OSError as exc:
                 warnings.append(f"{child}: {exc}")
     return found, warnings
@@ -1455,13 +1457,14 @@ class MainWindow(QMainWindow):
         if destination.exists() and QMessageBox.question(self, "TXT existente", f"Substituir {destination.name} somente se as pendências passarem na validação?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         result = import_pending_renpy(source, Path(path), scope=self._translation_scope(), provider=provider)
-        self.translation_status.setText(result.message)
+        summary = "\n".join([result.message, *result.warnings])
+        self.translation_status.setText(summary)
         if result.success:
             self.automatic_flow = False
             self.pending_txt = None
             self.translated_input.setText(result.generated_files[0])
             self.remember_godot_review_txt(result.generated_files[0])
-            QMessageBox.information(self, "TXT preparado", result.message + "\n\nO arquivo já está selecionado na tela Importar.")
+            QMessageBox.information(self, "TXT preparado", summary + "\n\nO arquivo já está selecionado na tela Importar.")
         else:
             QMessageBox.warning(self, "Pendências", result.message)
         self.update_translation_recovery()
@@ -1858,6 +1861,11 @@ class MainWindow(QMainWindow):
             summary = f"Reconhecidos: {report['total']} · No TXT: {report['new']} · Da memória: {report['reused']}."
             plugins = report["plugins"]
             notes = [f"Plugins: {plugins['status']}."]
+            if report.get("schema_texts"):
+                notes.append(f"Textos reconhecidos pelas declarações dos plugins: {report['schema_texts']}.")
+            if report.get("unrecognized_plugin_commands"):
+                notes.append(f"Comandos de plugin sem campos de texto reconhecidos: {report['unrecognized_plugin_commands']}. "
+                             "Nem todo comando contém texto visível.")
             for field, label in (("included", "Incluídos"), ("eligible_not_selected", "Compatíveis não selecionados"),
                                  ("skipped", "Ativos sem campos reconhecidos")):
                 if plugins.get(field):
@@ -3209,8 +3217,17 @@ class MainWindow(QMainWindow):
     def pick_project(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Selecione a pasta do projeto", self.project_input.text())
         if chosen:
-            self.project_input.setText(chosen)
-            self.remember_project(chosen, str(self.engine_combo.currentData()))
+            self.select_project_folder(chosen)
+
+    def select_project_folder(self, path: str) -> None:
+        try:
+            engine = detect_project_engine(Path(path))
+        except OSError:
+            engine = None
+        if engine is not None:
+            self.engine_combo.setCurrentIndex(self.engine_combo.findData(engine))
+        self.project_input.setText(path)
+        self.remember_project(path, str(self.engine_combo.currentData()))
 
     def detect_unity_tables(self) -> None:
         project = self.project_input.text().strip()
@@ -3570,8 +3587,7 @@ class MainWindow(QMainWindow):
     def set_dropped_project(self, path: str) -> None:
         if not self.change_review_project():
             return
-        self.project_input.setText(path)
-        self.remember_project(path, str(self.engine_combo.currentData()))
+        self.select_project_folder(path)
         self.show_page(1)
 
     def dragEnterEvent(self, event) -> None:

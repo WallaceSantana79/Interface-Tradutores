@@ -685,6 +685,8 @@ class PreviewExportTests(unittest.TestCase):
                     self.assertFalse(window.import_pending_button.isEnabled())
                     self.assertTrue(window.open_pending_txt_button.isHidden())
                     self.assertTrue(window.open_pending_folder_button.isHidden())
+                    self.assertFalse(pending.exists())
+                    self.assertTrue(translated.is_file())
                     self.assertEqual(script.read_bytes(), original)
                     result = importar_renpy(project, workspace, output)
                     self.assertTrue(result.success, result.message)
@@ -1083,10 +1085,17 @@ class PreviewExportTests(unittest.TestCase):
             (root / "Renpy" / "game").mkdir()
             (root / "Rpg" / "www" / "data").mkdir(parents=True)
             (root / "Rpg" / "www" / "data" / "System.json").write_text("{}", encoding="utf-8")
+            portable = root / "Portable" / "Files"
+            (portable / "data").mkdir(parents=True)
+            (portable / "js").mkdir()
+            (portable / "data" / "System.json").write_text("{}", encoding="utf-8")
+            (portable / "index.html").touch()
+            (portable / "js" / "rmmz_core.js").touch()
             (root / "Unity" / "Game_Data").mkdir(parents=True)
             (root / "Other").mkdir()
             found, warnings = scan_game_folders([str(root), str(root / "missing")])
-            self.assertEqual({(Path(path).name, engine) for path, engine in found}, {("Renpy", "renpy"), ("Rpg", "rpgm"), ("Unity", "unity")})
+            self.assertEqual({(Path(path).name, engine) for path, engine in found},
+                             {("Renpy", "renpy"), ("Rpg", "rpgm"), ("Portable", "rpgm"), ("Unity", "unity")})
             self.assertEqual(len(warnings), 1)
 
     def test_library_game_launches_on_double_click(self) -> None:

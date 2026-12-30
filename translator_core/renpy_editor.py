@@ -164,7 +164,7 @@ def _located(
             protected, tags = core.proteger_placeholders(source)
             candidate = translated[item] if aligned and item < len(translated) else None
             game_title = old and len(original) == 1 and core._is_game_title_string(path, source, titles, title_candidates)
-            writable = editable and not game_title
+            writable = editable and not game_title and bool(source.strip())
             span = tuple(offsets[next_index] + i for i in candidate.span(1)) if writable and candidate else (0, 0)
             result.append(ReviewRow(file, next_index + 1 if candidate else None, source, candidate[1] if candidate else "",
                                     path if writable else None, span, protected_source=protected, placeholders=tuple(tags),
@@ -207,6 +207,7 @@ def _txt_slots(content: str) -> dict[str, list[tuple[int, int]]]:
             raise ValueError(f"Cabeçalho duplicado no TXT: {key}")
         end = headers[i + 1].start() if i + 1 < len(headers) else len(content)
         parts = content[header.end():end].split("\n\n")
+        parts[-1] = parts[-1].removesuffix("\n")
         while parts and not parts[-1].strip():
             parts.pop()
         pos = header.end()
@@ -278,13 +279,16 @@ def load_txt(project: Path, language: str, workspace: Path, txt: Path) -> Review
                      or any("speaker" in item and item["speaker"] != speaker
                             for item, speaker in zip(items, speakers))):
             raise ValueError(f"O .rpy mudou desde a exportação ou pertence a outra versão: {file}")
-        if reference is not None and reference.get(key, []) != (
-            [item["source"] for item in items if item["status"] == "new"] if plan else sources
-        ):
-            raise ValueError(f"As falas de {file} não correspondem ao TXT original desta exportação.")
+        visible_sources = [item["source"] for item in items if item["status"] == "new"] if plan else sources
+        if reference is not None:
+            actual = reference.get(key, [])
+            if [*actual, *core._legacy_spacing_tail(visible_sources, len(actual))] != visible_sources:
+                raise ValueError(f"As falas de {file} não correspondem ao TXT original desta exportação.")
         segments = slots.get(key, [])
         expected = sum(item["status"] == "new" for item in items) if plan else len(items)
-        if len(segments) != expected:
+        tail = core._legacy_spacing_tail(visible_sources, len(segments)) if plan else []
+        complete = len(segments) + len(tail) == expected
+        if not complete:
             doc.issues.append(ReviewIssue(file, f"{len(segments)} entradas no TXT; {expected} esperada(s).", blocking=True))
         located_index = 0
         sequence_ok = [row.protected_source for row in located] == [text for text in sources if text]
@@ -293,6 +297,8 @@ def load_txt(project: Path, language: str, workspace: Path, txt: Path) -> Review
             kind, protected, ph = item["status"], item["source"], tuple(item["placeholders"])
             if kind == "skip":
                 cursor += int(not plan)
+                if protected:
+                    located_index += 1
                 continue
             original = core.restaurar_placeholders(protected, ph)
             # Use line numbers only when the whole source sequence matches.
@@ -309,13 +315,16 @@ def load_txt(project: Path, language: str, workspace: Path, txt: Path) -> Review
                 doc.rows.append(ReviewRow(file, line, original, original, protected_source=protected,
                                           placeholders=ph, block="strings", game_title=True))
                 continue
+            if plan and not protected.strip():
+                cursor += int(kind == "new")
+                continue
             value = item.get("translation", "") if kind == "memory" else ""
             if core._invalid_plan_memory(item):
                 value = protected
                 reason = core.MEMORY_FALLBACK_NOTICE
                 doc.issues.append(ReviewIssue(file, reason, len(doc.rows), identity=(file, len(doc.rows), reason, protected)))
             if kind != "memory":
-                if len(segments) == expected:
+                if complete and cursor < len(segments):
                     a, b = segments[cursor]
                     span = (offsets[a], offsets[b])
                     value = norm[a:b]

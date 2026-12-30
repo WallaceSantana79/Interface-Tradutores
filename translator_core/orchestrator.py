@@ -10,7 +10,8 @@ from .renpy_core import (
     TRANSLATIONS_FILENAME as RENPY_TRANSLATIONS,
     carregar_placeholders_global as renpy_load_placeholders,
     carregar_traducoes_global as renpy_load_translations,
-    expected_new_counts_from_plan as renpy_expected_new_counts_from_plan,
+    _legacy_spacing_tail as renpy_legacy_spacing_tail,
+    new_sources_from_plan as renpy_new_sources_from_plan,
     exportar_renpy,
     importar_renpy,
     resolve_renpy_portuguese_dir,
@@ -99,7 +100,7 @@ def _validate_project_directory(engine: str, project_dir: Path, renpy_language: 
         if data_dir is None:
             return JobResult(
                 False,
-                "Pasta RPGM inválida: não encontrei .json em www/data, data ou na pasta selecionada.",
+                "Pasta RPGM inválida: não encontrei .json em www/data, data, Files/data ou na pasta selecionada.",
             )
         data_desc = describe_rpgm_data_dir(project_dir, data_dir)
         return JobResult(True, f"Pasta RPGM válida. Pasta de dados: {data_desc}.")
@@ -197,7 +198,8 @@ def pre_validar_importacao(
 
         t_map = renpy_load_translations(translated)
         p_map = renpy_load_placeholders(placeholders)
-        plan_counts = renpy_expected_new_counts_from_plan(workspace)
+        plan_sources = renpy_new_sources_from_plan(workspace)
+        plan_counts = {key: len(rows) for key, rows in plan_sources.items()} if plan_sources is not None else None
         if not t_map and not (plan_counts is not None and sum(plan_counts.values()) == 0):
             return JobResult(False, "TXT traduzido não possui blocos válidos (Ren'Py).")
 
@@ -209,7 +211,10 @@ def pre_validar_importacao(
                 warnings.append(f"Chave {chave} sem placeholders correspondentes.")
                 continue
             expected_count = plan_counts[chave] if plan_counts is not None else len(ph_list)
-            if len(tr_list) != expected_count:
+            actual_count = len(tr_list)
+            if plan_sources is not None:
+                actual_count += len(renpy_legacy_spacing_tail(plan_sources[chave], actual_count))
+            if actual_count != expected_count:
                 warnings.append(
                     f"Chave {chave}: {len(tr_list)} traduções vs {expected_count} esperada(s) pelo plano."
                 )

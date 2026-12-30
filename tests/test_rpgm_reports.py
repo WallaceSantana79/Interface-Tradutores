@@ -6,7 +6,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from translator_core.orchestrator import exportar, importar
-from translator_core.rpgm_core import EXPORT_REPORT_FILENAME, IMPORT_REPORT_FILENAME, detectar_versao_rpgm
+from translator_core import rpgm_backups, rpgm_memory
+from translator_core.rpgm_core import EXPORT_REPORT_FILENAME, IMPORT_REPORT_FILENAME, detectar_versao_rpgm, detectar_runtime_rpgm, resolve_rpgm_data_dir
 
 
 class RpgmReportsTests(unittest.TestCase):
@@ -68,6 +69,39 @@ class RpgmReportsTests(unittest.TestCase):
         report = json.loads((self.reports / IMPORT_REPORT_FILENAME).read_bytes())
         counts = {entry["path"]: (entry["applied"], entry["changed"], entry["reused"]) for entry in report["files"]}
         self.assertEqual(counts, {"Items.json": (2, 1, 1), "System.json": (1, 1, 1)})
+
+    def test_portable_web_layout_supports_export_backup_and_memory(self):
+        game = self.game()
+        runtime = game / "Files"
+        (runtime / "js").mkdir(parents=True)
+        (game / "data").rename(runtime / "data")
+        (runtime / "index.html").touch()
+        (runtime / "js/plugins.js").write_text("var $plugins = [];", encoding="utf-8")
+        (runtime / "js/rmmz_core.js").write_text('Utils.RPGMAKER_VERSION = "1.10.0";', encoding="utf-8")
+        data = runtime / "data"
+        self.assertEqual(detectar_versao_rpgm(game), "MZ 1.10.0")
+        self.assertEqual(detectar_runtime_rpgm(game), "mz")
+        self.assertEqual(resolve_rpgm_data_dir(game), data)
+        self.assertEqual(rpgm_memory.memory_path(game, data), rpgm_memory.memory_path(runtime, data))
+        exported = exportar("rpgm", game, self.ws, rpgm_safe_only=True, rpgm_use_translation_memory=True)
+        self.assertTrue(exported.success, exported.message)
+        self.assertIn("Files/data", exported.message)
+        self.txt.write_bytes(self.txt.read_bytes().replace(b"Potion", b"Pocao"))
+        applied = importar("rpgm", game, self.ws, self.txt, criar_backup=True)
+        self.assertTrue(applied.success, applied.message)
+        self.assertIn(b"Pocao", (data / "Items.json").read_bytes())
+        self.assertTrue(rpgm_memory.has_memory(game))
+        backup, = rpgm_backups.list_backups(self.reports, game)
+        self.assertIn("Files/data/Items.json", backup.files)
+        rpgm_backups.restore_backup(self.reports, game, backup.path, ["Files/data/Items.json"])
+        self.assertIn(b"Potion", (data / "Items.json").read_bytes())
+
+    def test_arbitrary_nested_system_json_is_not_an_rpgm_project(self):
+        runtime = self.root / "Other" / "Files"
+        (runtime / "data").mkdir(parents=True)
+        (runtime / "data/System.json").write_bytes(b"{}")
+        self.assertIsNone(detectar_versao_rpgm(runtime.parent))
+        self.assertIsNone(resolve_rpgm_data_dir(runtime.parent))
 
     def test_import_reports_write_failure_after_first_file(self):
         game = self.game()

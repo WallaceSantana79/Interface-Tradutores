@@ -42,7 +42,7 @@ def memory_path(project: Path, data_dir: Path) -> Path | None:
     if not title or title in {"game", "project", "rpg maker", "untitled"}:
         return None
     root = data_dir.resolve().parent if data_dir.name.casefold() == "data" else project.resolve()
-    if root.name.casefold() == "www":
+    if root.name.casefold() == "www" or (root.name.casefold() == "files" and rpgm_core._portable_runtime_root(root.parent)):
         root = root.parent
     family = re.sub(r"[^\w]+", "-", root.name.casefold()).strip("-")
     family = re.sub(r"[-_](?:v(?:er(?:sion)?)?[-_]?)?\d+(?:[-_.]\d+)+(?:[a-z]+)?(?:[-_].*)?$", "", family)
@@ -60,7 +60,7 @@ def has_memory(project: Path) -> bool:
         data_dir = vxace_core.data_dir(project, version)
         path = memory_path(project, data_dir) if data_dir else None
         return bool(path and path.is_file())
-    for data_dir in (project / "www" / "data", project / "data", project):
+    for data_dir in rpgm_core.rpgm_data_candidates(project):
         if (data_dir / "System.json").is_file():
             path = memory_path(project, data_dir)
             return bool(path and path.is_file())

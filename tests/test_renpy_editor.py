@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from translator_core import renpy_editor as editor
-from translator_core.orchestrator import exportar, importar
+from translator_core.orchestrator import exportar, importar, pre_validar_importacao
 from translator_core.renpy_review import list_backups, restore_backup
 
 
@@ -56,6 +56,44 @@ class RenpyEditorTests(unittest.TestCase):
         self.assertEqual(self.script.read_bytes(), expected)
         restore_backup(self.renpy, self.project, list_backups(self.renpy, self.project)[0]["path"])
         self.assertEqual(self.script.read_bytes(), self.original)
+
+    def test_spacing_slots_preserved_on_new_and_legacy_exports(self):
+        fragment = '\ntranslate portuguese spacing:\n    # e " "\n    e " "\n'
+        self.script.write_text(PLAN + fragment, encoding="utf-8")
+        core = editor.core
+        result = exportar("renpy", self.project, self.workspace, use_translation_memory=False)
+        self.assertTrue(result.success, result.message)
+        source = self.renpy / core.TRANSLATIONS_FILENAME
+        plan_path = self.renpy / core.EXPORT_PLAN_FILENAME
+        plan = json.loads(plan_path.read_bytes())
+        self.assertEqual(plan["files"][0]["items"][-1]["status"], "skip")
+        self.assertNotIn("\n \n", source.read_text(encoding="utf-8-sig"))
+
+        # Simulate a workspace exported before whitespace-only slots were skipped.
+        plan["files"][0]["items"][-1]["status"] = "new"
+        plan_path.write_text(json.dumps(plan), encoding="utf-8")
+        with source.open("a", encoding="utf-8") as stream:
+            stream.write(" \n\n")
+        with (self.renpy / core.PLACEHOLDERS_FILENAME).open("a", encoding="utf-8") as stream:
+            stream.write("\n")
+        translated = self.renpy / "translation.txt"
+        content = source.read_text(encoding="utf-8-sig").replace("Save game", "Salvar agora")
+        content = content.replace("[PLACEHOLDER_0]. We... emailed?", "[PLACEHOLDER_0]. Mandamos um e-mail?")
+        translated.write_text(content.rstrip() + "\n", encoding="utf-8")
+        checked = pre_validar_importacao("renpy", self.project, self.workspace, translated)
+        self.assertTrue(checked.success, checked.message)
+        self.assertEqual(checked.warnings, [])
+        doc = editor.load_txt(self.project, "portuguese", self.renpy, translated)
+        self.assertEqual(len(doc.rows), 3)
+        self.assertFalse(any(issue.blocking for issue in doc.warnings()))
+        result = importar("renpy", self.project, self.workspace, translated, criar_backup=False)
+        self.assertTrue(result.success, result.message)
+        self.assertIn('new "Salvar agora"', self.script.read_text(encoding="utf-8-sig"))
+        self.assertIn(fragment.strip(), self.script.read_text(encoding="utf-8-sig"))
+
+    def test_spacing_compatibility_does_not_allow_missing_dialogue(self):
+        self.assertEqual(editor.core._legacy_spacing_tail(["Line", " ", "Other line", " "], 1), [])
+        self.assertEqual(editor.core._legacy_spacing_tail(["Line", " "], 1), [" "])
 
     def test_external_edit_preserves_drafts_and_disk(self):
         doc = editor.load_game(self.project, "portuguese")

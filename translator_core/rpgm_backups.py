@@ -84,6 +84,8 @@ def restore_backup(workspace: Path, project: Path, backup: Path, selected: list[
         raise ValueError("A pasta de dados RPG Maker não foi encontrada.")
     runtime = None if legacy else core.resolve_rpgm_runtime_root(project)
     plugin_paths = (runtime / "js/plugins.js", runtime / "js/plugins" / core.OVERLAY_PLUGIN_FILENAME) if runtime else ()
+    if runtime:
+        plugin_paths += tuple(runtime / name for name in core.rpgm_display.display_files())
     staged, committed = [], []
     safety = None
     try:

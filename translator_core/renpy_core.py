@@ -567,6 +567,7 @@ def carregar_traducoes_global(nome_txt: str | Path) -> dict[str, list[str]]:
         filename, body = sec.split(" ===\n", 1)
         filename = filename.strip()
         blocos = body.split("\n\n")
+        blocos[-1] = blocos[-1].removesuffix("\n")
         while len(blocos) > 0 and blocos[-1].strip() == "":
             blocos.pop()
         mapa[filename] = blocos
@@ -1017,8 +1018,10 @@ def exportar_renpy(
     plan_path = workspace / EXPORT_PLAN_FILENAME
     memory = _load_translation_memory(project) if use_translation_memory else None
     protected_titles = sum(len(entry[-1]) for entry in export_entries)
-    use_plan = use_translation_memory or bool(protected_titles)
-    total_texts = sum(sum(bool(texto) for texto in entry[1]) - len(entry[-1]) for entry in export_entries)
+    use_plan = use_translation_memory or bool(protected_titles) or any(
+        text and not text.strip() for entry in export_entries for text in entry[1]
+    )
+    total_texts = sum(sum(bool(texto.strip()) for texto in entry[1]) - len(entry[-1]) for entry in export_entries)
     reused_count = 0
     new_count = 0
     plan_files: list[dict] = []
@@ -1041,12 +1044,12 @@ def exportar_renpy(
                 if idx_t in title_slots:
                     plan_items.append({"status": GAME_TITLE_STATUS, "source": texto, "placeholders": phs})
                     continue
-                # A comment such as "# voice" occupies a reintegration slot but is not dialogue.
-                if texto == "":
+                # Voice comments and whitespace-only strings keep their original slot.
+                if not texto.strip():
                     plan_items.append(
                         {
                             "status": "skip",
-                            "source": "",
+                            "source": texto,
                             "placeholders": phs,
                         }
                     )
@@ -1165,11 +1168,11 @@ def exportar_renpy(
     )
 
 
-def expected_new_counts_from_plan(workspace_dir: str | Path) -> dict[str, int] | None:
+def new_sources_from_plan(workspace_dir: str | Path) -> dict[str, list[str]] | None:
     plan = _load_export_plan(Path(workspace_dir))
     if plan is None:
         return None
-    counts: dict[str, int] = {}
+    sources: dict[str, list[str]] = {}
     for file_entry in plan.get("files", []):
         if not isinstance(file_entry, dict):
             continue
@@ -1177,8 +1180,20 @@ def expected_new_counts_from_plan(workspace_dir: str | Path) -> dict[str, int] |
         items = file_entry.get("items")
         if not key or not isinstance(items, list):
             continue
-        counts[key] = sum(1 for item in items if isinstance(item, dict) and item.get("status") == "new")
-    return counts
+        sources[key] = [str(item.get("source") or "") for item in items
+                        if isinstance(item, dict) and item.get("status") == "new"]
+    return sources
+
+
+def expected_new_counts_from_plan(workspace_dir: str | Path) -> dict[str, int] | None:
+    sources = new_sources_from_plan(workspace_dir)
+    return {key: len(rows) for key, rows in sources.items()} if sources is not None else None
+
+
+def _legacy_spacing_tail(sources: list[str], count: int) -> list[str]:
+    """Recover old TXT slots trimmed by the reader, but never missing dialogue."""
+    tail = sources[count:]
+    return tail if all(source and not source.strip() for source in tail) else []
 
 
 def _build_full_translations_from_plan(
@@ -1198,6 +1213,9 @@ def _build_full_translations_from_plan(
             continue
 
         new_translations = t_map.get(key, [])
+        new_sources = [str(item.get("source") or "") for item in items
+                       if isinstance(item, dict) and item.get("status") == "new"]
+        new_translations = [*new_translations, *_legacy_spacing_tail(new_sources, len(new_translations))]
         new_cursor = 0
         full_translations[key] = []
         full_placeholders[key] = []
@@ -1257,7 +1275,7 @@ def _update_translation_memory_from_import(
             if not isinstance(item, dict) or idx >= len(translations):
                 continue
             source = str(item.get("source") or "")
-            if not source or item.get("status") == GAME_TITLE_STATUS or _invalid_plan_memory(item):
+            if not source.strip() or item.get("status") == GAME_TITLE_STATUS or _invalid_plan_memory(item):
                 continue
             ui_label = item.get("ui_label") is True
             if ui_label and preserves_date(relpath, source, item.get("placeholders") or []):
@@ -1384,6 +1402,9 @@ def importar_renpy(
                         raise ValueError(f"{mapa_arquivos[chave]} mudou desde a exportação. Exporte novamente.")
                 if len(sources) != len(t_map[chave]) or source_placeholders != p_map[chave]:
                     raise ValueError(f"Estrutura ou placeholders de {mapa_arquivos[chave]} não correspondem à exportação.")
+                for item in items:
+                    if item.get("status") == "new" and not item["source"].strip():
+                        item["status"] = "skip"
                 title_slots.update(index for index, item in enumerate(items) if item.get("status") == GAME_TITLE_STATUS)
                 for index in title_slots:
                     t_map[chave][index] = sources[index]
@@ -1394,7 +1415,7 @@ def importar_renpy(
                 file_warnings.extend(f"{mapa_arquivos[chave]}, item {index + 1}: {MEMORY_FALLBACK_NOTICE}"
                                      for index in sorted(invalid_memory))
                 for index, (source, translation) in enumerate(zip(sources, t_map[chave])):
-                    if index in title_slots:
+                    if index in title_slots or (items and items[index].get("status") == "skip"):
                         continue
                     if plan is None:
                         translation = t_map[chave][index] = _repair_translation_text(source, translation)

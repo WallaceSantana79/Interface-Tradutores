@@ -32,7 +32,9 @@ def rpgm_backup_identity(project: Path) -> dict:
         except (OSError, ValueError, RecursionError):
             pass
         return {"format": version}
-    for root in (project / "www/data", project / "data", project):
+    from .rpgm_core import rpgm_data_candidates
+
+    for root in rpgm_data_candidates(project):
         path = root / "System.json"
         if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(project):
             continue

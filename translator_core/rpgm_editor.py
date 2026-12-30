@@ -29,6 +29,7 @@ class RpgmReviewRow(ReviewRow):
 @dataclass
 class RpgmReviewDocument(ReviewDocument):
     sources: dict[str, tuple[Path, str]] = field(default_factory=dict)
+    plugin_schemas: dict = field(default_factory=dict)
 
     def warnings(self, drafts: dict[int, str] | None = None) -> list[ReviewIssue]:
         drafts = drafts or {}
@@ -111,6 +112,7 @@ def load_txt(project: Path, _language: str, workspace: Path, txt: Path) -> RpgmR
     data_dir = rgss.data_dir(project, version) if legacy else core.resolve_rpgm_data_dir(project)
     if data_dir is None:
         raise ValueError("A pasta de dados do RPG Maker não foi encontrada.")
+    schemas = None if legacy else core._planned_schemas(data_dir, manifest)
     line_breaks = [match.end() for match in _NEWLINE.finditer(content)]
     doc.file_by_key = mapping
     if blocks is None:
@@ -136,7 +138,8 @@ def load_txt(project: Path, _language: str, workspace: Path, txt: Path) -> RpgmR
         if digest != (manifest["hashes"][key] if legacy else manifest["files"][name]):
             raise ValueError(f"{name} mudou desde a exportação. Exporte novamente.")
         doc.sources[name] = (path, digest)
-        _, targets = _game_targets(name, original)
+        _, targets = _game_targets(name, original, display_rules=manifest.get("display_rules") is True,
+                                   documents=manifest.get("document_reader") is True, schemas=schemas)
         if blocks is None:
             rows = [(t.protected_text, t.placeholders, "", None) for t in targets]
         else:
@@ -255,14 +258,35 @@ def _save_references(project: Path, workspace: Path, files: dict) -> None:
     core._write_rpgm_file(path, json.dumps({"project": str(project.resolve()), "files": files}, ensure_ascii=False))
 
 
-def _game_targets(name: str, raw: bytes):
+def _game_targets(name: str, raw: bytes, *, display_rules=True, documents=True, schemas=None):
     if Path(name).suffix in rgss.EXTENSIONS:
         return rgss.review_targets(raw, name)
     if name == core.PLUGIN_LABELS_BLOCK:
         prefix, data, suffix = core._read_plugin_config(raw)
-        return (prefix, data, suffix), core._collect_plugin_labels(data)[0]
+        return (prefix, data, suffix), core._collect_plugin_labels(data, schemas)[0]
+    if name in core.rpgm_display.display_files():
+        return core._display_plugin_targets(name, raw)
     data = json.loads(raw)
-    return data, core._safe_text_targets(data, name)
+    return data, core._safe_text_targets(data, name, display_rules=display_rules, documents=documents, schemas=schemas)
+
+
+def _display_files(project: Path, data: Path) -> list[str]:
+    result = []
+    for name in core.rpgm_display.display_files():
+        try:
+            core._safe_source_path(project, data, name)
+        except (OSError, ValueError):
+            continue
+        result.append(name)
+    return result
+
+
+def _document_display_ready(project: Path, data: Path) -> bool:
+    try:
+        reader = core._safe_source_path(project, data, core.rpgm_display.DOCUMENT_PLUGIN)
+        return core.rpgm_display.document_display_enabled(reader.read_bytes().decode("utf-8-sig"))
+    except (OSError, ValueError):
+        return False
 
 
 def _reference_rows(name, targets):
@@ -315,6 +339,10 @@ def link_original(project: Path, workspace: Path, original: Path) -> OriginalLin
     names = [path.name for path in sorted(data.glob("*.json"))]
     if core._plugin_config_path(project, data):
         names.append(core.PLUGIN_LABELS_BLOCK)
+    names.extend(_display_files(project, data))
+    documents = _document_display_ready(project, data)
+    current_schemas = core.rpgm_plugin_schema.Schemas(data)
+    source_schemas = core.rpgm_plugin_schema.Schemas(clean)
     matched, skipped = [], []
     texts = 0
     for name in names:
@@ -323,13 +351,14 @@ def link_original(project: Path, workspace: Path, original: Path) -> OriginalLin
             if current_path.is_symlink():
                 raise ValueError("Arquivo vinculado.")
             current = current_path.read_bytes()
-            current_parsed, current_targets = _game_targets(name, current)
+            current_parsed, current_targets = _game_targets(name, current, documents=documents, schemas=current_schemas)
             if not current_targets:
                 continue
             source_path = core._safe_source_path(original, clean, name)
             if source_path.is_symlink() or source_path.samefile(current_path):
                 raise ValueError("A referência precisa ser uma cópia separada.")
-            source_parsed, source_targets = _game_targets(name, source_path.read_bytes())
+            source_raw = source_path.read_bytes()
+            source_parsed, source_targets = _game_targets(name, source_raw, documents=documents, schemas=source_schemas)
             if (len(current_targets) != len(source_targets) or any(
                 (before.context, before.choice, before.placeholders) != (after.context, after.choice, after.placeholders)
                 for before, after in zip(source_targets, current_targets)
@@ -339,7 +368,11 @@ def link_original(project: Path, workspace: Path, original: Path) -> OriginalLin
             # Compare the non-translatable data with only confirmed text slots masked.
             for target in current_targets + source_targets:
                 target.apply("__interface_tradutores_text__")
-            if name == core.PLUGIN_LABELS_BLOCK:
+            if name in core.rpgm_display.display_files():
+                reader = name == core.rpgm_display.DOCUMENT_PLUGIN and documents
+                current_parsed = core._serialize_display_plugin(current_parsed, current, document_reader=reader)
+                source_parsed = core._serialize_display_plugin(source_parsed, source_raw, document_reader=reader)
+            elif name == core.PLUGIN_LABELS_BLOCK:
                 current_parsed, source_parsed = current_parsed[1], source_parsed[1]
             if current_parsed != source_parsed or current_path.read_bytes() != current:
                 raise ValueError("A estrutura não coincide ou o arquivo mudou.")
@@ -392,13 +425,13 @@ def _link_rgss_original(project: Path, workspace: Path, original: Path, version:
 
 
 def capture_import_references(project: Path, workspace: Path, files: dict,
-                              originals: dict[str, bytes]) -> None:
+                              originals: dict[str, bytes], **target_options) -> None:
     references = _references(project, workspace)
     for name, path in files.items():
         old = originals[name]
         current = path.read_bytes()
-        _, old_targets = _game_targets(name, old)
-        _, current_targets = _game_targets(name, current)
+        _, old_targets = _game_targets(name, old, **target_options)
+        _, current_targets = _game_targets(name, current, **target_options)
         if len(old_targets) != len(current_targets):
             references.pop(name, None)
             continue
@@ -424,6 +457,10 @@ def load_game(project: Path, _language: str, workspace: Path) -> RpgmReviewDocum
              if legacy else [path.name for path in sorted(data_dir.glob("*.json"))])
     if not legacy and core._plugin_config_path(project, data_dir):
         names.append(core.PLUGIN_LABELS_BLOCK)
+    if not legacy:
+        names.extend(_display_files(project, data_dir))
+    documents = not legacy and _document_display_ready(project, data_dir)
+    schemas = None if legacy else core.rpgm_plugin_schema.Schemas(data_dir)
     for name in names:
         try:
             if legacy:
@@ -433,7 +470,7 @@ def load_game(project: Path, _language: str, workspace: Path) -> RpgmReviewDocum
                 if path.is_symlink():
                     continue
                 blob = path.read_bytes()
-            _, targets = _game_targets(name, blob)
+            _, targets = _game_targets(name, blob, documents=documents, schemas=schemas)
         except (OSError, ValueError, RecursionError):
             doc.issues.append(ReviewIssue(name, "Arquivo ignorado: formato ou caminho não reconhecido."))
             continue
@@ -461,12 +498,16 @@ def load_game(project: Path, _language: str, workspace: Path) -> RpgmReviewDocum
                 placeholders=tuple(target.placeholders), block=group, location=location, ordinal=index,
                 reference=reference, linked=linked,
             ))
+    if schemas is not None:
+        doc.plugin_schemas = schemas.hashes.copy()
     return doc
 
 
 def _serialize_game(name, parsed, original):
     if Path(name).suffix in rgss.EXTENSIONS:
         return rgss.serialize_review(name, parsed, original)
+    if name in core.rpgm_display.display_files():
+        return core._serialize_display_plugin(parsed, original).encode("utf-8")
     if name != core.PLUGIN_LABELS_BLOCK:
         return _raw(json.dumps(parsed, ensure_ascii=False, separators=(",", ":")), original)
     prefix, data, suffix = parsed
@@ -497,6 +538,8 @@ def save_game_review(doc: RpgmReviewDocument, drafts: dict[int, str], workspace:
         raise ValueError("A pasta de dados do RPG Maker não foi encontrada.")
     staged, committed = [], []
     references = _references(doc.project, workspace)
+    documents = not legacy and _document_display_ready(doc.project, data_dir)
+    schemas = None if legacy else core._planned_schemas(data_dir, {"plugin_schemas": doc.plugin_schemas})
     backup = None
     try:
         for name, edits in by_file.items():
@@ -510,14 +553,14 @@ def save_game_review(doc: RpgmReviewDocument, drafts: dict[int, str], workspace:
                 raise ValueError(f"O caminho de {name} mudou.")
             if _digest(original) != digest:
                 raise ValueError(f"{name} mudou fora do editor. O rascunho foi mantido.")
-            parsed, targets = _game_targets(name, original)
+            parsed, targets = _game_targets(name, original, documents=documents, schemas=schemas)
             for row, value in edits:
                 target = targets[row.ordinal]
                 if target.protected_text != row.protected_source or tuple(target.placeholders) != row.placeholders:
                     raise ValueError(f"O texto em {name} mudou. Recarregue a revisão.")
                 target.apply(core.restaurar_placeholders(value, row.placeholders))
             result = _serialize_game(name, parsed, original)
-            _, verified = _game_targets(name, result)
+            _, verified = _game_targets(name, result, documents=documents, schemas=schemas)
             if len(verified) != len(targets):
                 raise ValueError(f"A edição mudou a estrutura de {name}. Nenhum arquivo foi gravado.")
             staged.append((name, path, _stage(path, result), original, result))
